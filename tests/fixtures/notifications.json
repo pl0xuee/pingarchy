@@ -1,0 +1,78 @@
+[
+  {
+    "id": "9000000001",
+    "unread": true,
+    "reason": "review_requested",
+    "updated_at": "2026-11-30T10:00:00Z",
+    "last_read_at": null,
+    "subject": {
+      "title": "Add worktree cleanup on exit",
+      "url": "https://api.github.com/repos/acme/widgets/pulls/42",
+      "latest_comment_url": "https://api.github.com/repos/acme/widgets/pulls/42",
+      "type": "PullRequest"
+    },
+    "repository": {"id": 1, "full_name": "acme/widgets", "private": false, "owner": {"login": "acme", "type": "Organization"}},
+    "url": "https://api.github.com/notifications/threads/9000000001",
+    "subscription_url": "https://api.github.com/notifications/threads/9000000001/subscription"
+  },
+  {
+    "id": "9000000002",
+    "unread": true,
+    "reason": "mention",
+    "updated_at": "2026-11-30T09:00:00Z",
+    "last_read_at": null,
+    "subject": {
+      "title": "Crash when the bar is on a second monitor",
+      "url": "https://api.github.com/repos/acme/widgets/issues/7",
+      "latest_comment_url": "https://api.github.com/repos/acme/widgets/issues/comments/555",
+      "type": "Issue"
+    },
+    "repository": {"id": 1, "full_name": "acme/widgets", "private": false, "owner": {"login": "acme", "type": "Organization"}},
+    "url": "https://api.github.com/notifications/threads/9000000002"
+  },
+  {
+    "id": "9000000003",
+    "unread": true,
+    "reason": "subscribed",
+    "updated_at": "2026-11-30T08:00:00Z",
+    "last_read_at": null,
+    "subject": {
+      "title": "<img src=https://evil.invalid/x> <b>bold</b> &amp; friends",
+      "url": "https://api.github.com/repos/pl0xuee/kvistcode/issues/12",
+      "latest_comment_url": "https://api.github.com/repos/pl0xuee/kvistcode/issues/12",
+      "type": "Issue"
+    },
+    "repository": {"id": 2, "full_name": "pl0xuee/kvistcode", "private": false, "owner": {"login": "pl0xuee", "type": "User"}},
+    "url": "https://api.github.com/notifications/threads/9000000003"
+  },
+  {
+    "id": "9000000004",
+    "unread": true,
+    "reason": "ci_activity",
+    "updated_at": "2026-11-30T07:00:00Z",
+    "last_read_at": null,
+    "subject": {
+      "title": "CI workflow run succeeded for main branch",
+      "url": null,
+      "latest_comment_url": null,
+      "type": "CheckSuite"
+    },
+    "repository": {"id": 3, "full_name": "acme/tooling", "private": false, "owner": {"login": "acme", "type": "Organization"}},
+    "url": "https://api.github.com/notifications/threads/9000000004"
+  },
+  {
+    "id": "9000000005",
+    "unread": true,
+    "reason": "subscribed",
+    "updated_at": "2026-11-29T20:00:00Z",
+    "last_read_at": null,
+    "subject": {
+      "title": "v2.0.0",
+      "url": "https://api.github.com/repos/someone/lib/releases/123",
+      "latest_comment_url": "https://api.github.com/repos/someone/lib/releases/123",
+      "type": "Release"
+    },
+    "repository": {"id": 4, "full_name": "someone/lib", "private": false, "owner": {"login": "someone", "type": "User"}},
+    "url": "https://api.github.com/notifications/threads/9000000005"
+  }
+]

@@ -1,0 +1,577 @@
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import qs.Commons as Commons
+import "Model.js" as Model
+
+// Owns the single backend process (backend/daemon.py) and mirrors its state
+// as QML properties. Loaded once by the shell (service kind) and shared by
+// every monitor's bar widget; Panel.qml falls back to an inline instance on
+// bars that cannot hand services over. The backend starts only once a widget
+// claims the service (`active`).
+Item {
+  id: root
+
+  property var shell: null
+  property var settings: ({})
+  property bool active: false
+
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
+  // ------------------------------------------------------------ backend
+  readonly property string updaterPath: decodeURIComponent(String(Qt.resolvedUrl("tools/update.sh")).replace(/^file:\/\//, ""))
+  readonly property string backendPath: decodeURIComponent(String(Qt.resolvedUrl("backend/daemon.py")).replace(/^file:\/\//, ""))
+  property bool backendRunning: false
+  property bool backendReady: false
+  property bool backendFailed: false
+  property string backendError: ""
+  property int crashCount: 0
+  property real backendStartedAt: 0
+  property int _seq: 0
+  property var _pending: ({})
+
+  // -------------------------------------------------------------- state
+  property var snapshot: null
+  readonly property bool snapshotLoaded: snapshot !== null
+  readonly property var auth: snapshot && snapshot.auth ? snapshot.auth : ({ state: "checking", login: "", scopes: [], missing: [] })
+  readonly property var sync: snapshot && snapshot.sync ? snapshot.sync : ({ state: "idle", lastSyncAt: 0, error: "" })
+  readonly property var rate: snapshot && snapshot.rate ? snapshot.rate : ({ remaining: 0, limit: 0, resetAt: 0 })
+  readonly property var quiet: snapshot && snapshot.quiet ? snapshot.quiet : ({ snoozedUntil: 0, quietHours: false, locked: false })
+  readonly property var counts: snapshot && snapshot.counts ? snapshot.counts : ({ needsYou: 0, ci: 0, ciDefaultFailing: false, activityNew: 0 })
+  readonly property var stats: snapshot && snapshot.stats ? snapshot.stats : ({})
+  readonly property var sparks: snapshot && snapshot.sparks ? snapshot.sparks : ({})
+  readonly property var repos: snapshot && Array.isArray(snapshot.repos) ? snapshot.repos : []
+  readonly property string version: Model.VERSION
+  // Newer release, from the backend's 6-hourly check: { version, url } or null.
+  readonly property var update: snapshot && snapshot.update && Model.safeUrl(snapshot.update.url) !== ""
+                                  && /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(String(snapshot.update.version)) ? snapshot.update : null
+  readonly property bool signedIn: auth.state === "ok"
+  // Until the first request answers, auth reads "checking". A login and a
+  // previous sync mean the cached data is still worth showing meanwhile.
+  readonly property bool authPending: auth.state === "checking" && !(String(auth.login || "") !== "" && sync.lastSyncAt > 0)
+  readonly property bool hasData: signedIn || (auth.state === "checking" && !authPending)
+
+  // Optimistic hides: an item acted on disappears at once. Keys map to the
+  // time they were hidden; see _hide() and _pruneHidden().
+  property var _hidden: ({})
+  function _visible(list) {
+    if (!Array.isArray(list)) return []
+    var hidden = _hidden
+    if (Object.keys(hidden).length === 0) return list
+    return list.filter(function(it) { return it && !hidden[it.key] })
+  }
+  readonly property var inbox: _visible(snapshot ? snapshot.inbox : [])
+  readonly property var ci: _visible(snapshot ? snapshot.ci : [])
+  readonly property var activity: _visible(snapshot ? snapshot.activity : [])
+
+  // Ticks every 30 s so relative ages and snooze countdowns stay current.
+  property real now: Date.now()
+  Timer { interval: 30000; repeat: true; running: root.active; onTriggered: root.now = Date.now() }
+
+  readonly property string iconState: Model.iconState(snapshot, { failed: backendFailed, now: now })
+  readonly property int attention: Model.attentionCount(snapshot) - _hiddenAttention
+  readonly property int _hiddenAttention: {
+    var n = 0
+    var hidden = _hidden
+    var lists = [snapshot ? snapshot.inbox : [], snapshot ? snapshot.ci : []]
+    for (var l = 0; l < lists.length; l++) {
+      var list = Array.isArray(lists[l]) ? lists[l] : []
+      for (var i = 0; i < list.length; i++) if (list[i] && hidden[list[i].key] && list[i].unread) n++
+    }
+    return Math.min(n, Model.attentionCount(snapshot))
+  }
+  readonly property bool snoozed: (quiet.snoozedUntil || 0) > now
+  readonly property bool quietNow: quiet.quietHours === true
+
+  readonly property string tooltipText: {
+    var tick = now
+    var title = "Pingarchy"
+    switch (iconState) {
+    case "error": return title + "\n" + strings.t("tooltip.backendFailed", "Backend stopped: open the panel to restart it")
+    case "starting": return title + "\n" + strings.t("tooltip.starting", "Starting…")
+    case "signin": return title + "\n" + strings.t("tooltip.signin", "Sign in to GitHub: open the panel")
+    case "offline": return title + "\n" + strings.t("tooltip.offline", "Offline: showing the last known state")
+    }
+    var parts = []
+    var n = counts.needsYou | 0
+    var c = counts.ci | 0
+    if (n > 0) parts.push(Model.fmt(strings.tn("tooltip.needsYou", n, "%1 need you"), n))
+    if (c > 0) parts.push(Model.fmt(strings.tn("tooltip.ci", c, "%1 CI"), c))
+    var line = parts.length ? parts.join(" · ") : strings.t("tooltip.clear", "Nothing needs you")
+    var lines = [title, line]
+    if (snoozed) lines.push(Model.fmt(strings.t("tooltip.snoozed", "Notifications snoozed until %1"), Qt.formatTime(new Date(quiet.snoozedUntil), Qt.locale(Commons.I18n.formatLocale), Locale.ShortFormat)))
+    else if (quietNow) lines.push(strings.t("tooltip.quiet", "Quiet hours"))
+    if (sync.lastSyncAt > 0) {
+      var age = Model.shortAge(sync.lastSyncAt, tick)
+      lines.push(age === "now" ? strings.t("tooltip.syncedNow", "Synced just now") : Model.fmt(strings.t("tooltip.synced", "Synced %1 ago"), age))
+    }
+    return Model.sanitizeText(lines.join("\n"), 400).replace(/ {2,}/g, " ")
+  }
+
+  // Short transient messages for the panel's hint strip.
+  property string toast: ""
+  property string actionError: ""
+  function showToast(text) { toast = Model.plain(text, 120); toastTimer.restart() }
+  function _actionFailed(error) {
+    actionError = Model.plain(error && error.message ? error.message : strings.t("error.generic", "Something went wrong"), 160)
+    actionErrorTimer.restart()
+  }
+  Timer { id: toastTimer; interval: 2000; onTriggered: root.toast = "" }
+  Timer { id: actionErrorTimer; interval: 8000; onTriggered: root.actionError = "" }
+
+  function setting(name, fallback) {
+    var value = settings ? settings[name] : undefined
+    return value === undefined || value === null ? fallback : value
+  }
+
+  // ------------------------------------------------------------ requests
+
+  function request(cmd, params, callback, timeoutMs) {
+    if (!backend.running) {
+      if (callback) callback(false, null, { code: "backend_down", message: strings.t("error.backendDown", "The backend is not running") })
+      return ""
+    }
+    _seq += 1
+    var id = "q" + _seq
+    var next = Object.assign({}, _pending)
+    next[id] = { cb: callback || null, deadline: Date.now() + (timeoutMs || 15000) }
+    _pending = next
+    backend.write(JSON.stringify({ id: id, cmd: cmd, params: params || {} }) + "\n")
+    return id
+  }
+
+  function _resolve(id, ok, data, error) {
+    var entry = _pending[id]
+    if (!entry) return
+    var next = Object.assign({}, _pending)
+    delete next[id]
+    _pending = next
+    if (entry.cb) {
+      try { entry.cb(ok, data, error) } catch (e) { console.warn("pingarchy: callback failed", e) }
+    }
+  }
+
+  function _failAllPending(message) {
+    var ids = Object.keys(_pending)
+    for (var i = 0; i < ids.length; i++) _resolve(ids[i], false, null, { code: "backend_down", message: message })
+  }
+
+  Timer {
+    interval: 1000
+    repeat: true
+    running: Object.keys(root._pending).length > 0
+    onTriggered: {
+      var t = Date.now()
+      var ids = Object.keys(root._pending)
+      for (var i = 0; i < ids.length; i++) {
+        var entry = root._pending[ids[i]]
+        if (entry && entry.deadline < t)
+          root._resolve(ids[i], false, null, { code: "timeout", message: strings.t("error.timeout", "The backend did not answer in time") })
+      }
+    }
+  }
+
+  // -------------------------------------------------------------- events
+
+  function _handleLine(line) {
+    if (!line || line.length === 0 || line.length > 4 * 1024 * 1024) return
+    var msg
+    try { msg = JSON.parse(line) } catch (e) { console.warn("pingarchy: bad backend line"); return }
+    if (!msg || typeof msg !== "object") return
+    var type = String(msg.type || "")
+    if (type === "reply") _resolve(String(msg.id || ""), msg.ok === true, msg.data, msg.error || null)
+    else if (type === "snapshot") _applySnapshot(msg.data)
+    else if (type === "notify") _queueNotification(msg.data)
+    else if (type === "log" && msg.data) console.info("pingarchy:", Model.plain(msg.data.message, 300))
+  }
+
+  function _applySnapshot(s) {
+    if (!s || typeof s !== "object") return
+    snapshot = s
+    _pruneHidden()
+    crashCount = 0
+  }
+
+  function _hello() {
+    request("hello", { protocol: 1 }, function(ok, data, error) {
+      if (!ok) {
+        backendFailed = true
+        backendError = Model.plain(error && error.message ? error.message : "hello failed", 200)
+        backend.running = false
+        return
+      }
+      backendReady = true
+      _lastConfigJson = ""
+      _pushConfig()
+      if (_panelOpen) request("set_panel_open", { open: true })
+      if (locked) request("set_locked", { locked: true })
+    }, 10000)
+  }
+
+  // ---------------------------------------------------------------- config
+
+  property string _lastConfigJson: ""
+  function _pushConfig() {
+    if (!backendReady) return
+    var cfg = Model.buildConfig(settings)
+    var json = JSON.stringify(cfg)
+    if (json === _lastConfigJson) return
+    _lastConfigJson = json
+    request("set_config", { config: cfg })
+  }
+  onSettingsChanged: configTimer.restart()
+  Timer { id: configTimer; interval: 300; onTriggered: root._pushConfig() }
+
+  // ------------------------------------------------------------ lock state
+  // Best effort: Omarchy currently keeps the lock service private from
+  // third-party plugins, so this is null today and "locked" stays false.
+  readonly property var lockService: shell && typeof shell.serviceFor === "function" ? shell.serviceFor("omarchy.lock") : null
+  readonly property bool locked: lockService !== null && lockService !== undefined && lockService.locked === true
+  onLockedChanged: if (backendReady) request("set_locked", { locked: locked })
+
+  property bool _panelOpen: false
+  function setPanelOpen(open) {
+    if (_panelOpen === open) return
+    _panelOpen = open
+    if (backendReady) request("set_panel_open", { open: open })
+    if (open) now = Date.now()
+  }
+
+  // --------------------------------------------------------------- actions
+
+  // Optimistic hides outlive the snapshot that may still carry the item
+  // (the backend replies before its next sync), then expire on their own.
+  function _hide(key) {
+    var next = Object.assign({}, _hidden)
+    next[key] = Date.now()
+    _hidden = next
+  }
+  function _pruneHidden() {
+    var keys = Object.keys(_hidden)
+    if (keys.length === 0) return
+    var cutoff = Date.now() - 20000
+    var next = {}
+    for (var i = 0; i < keys.length; i++) if (_hidden[keys[i]] > cutoff) next[keys[i]] = _hidden[keys[i]]
+    _hidden = next
+  }
+  function _unhide(key) {
+    if (!_hidden[key]) return
+    var next = Object.assign({}, _hidden)
+    delete next[key]
+    _hidden = next
+  }
+
+  function refresh(force) {
+    request("refresh", { force: force === true }, function(ok, data, error) {
+      if (!ok && force) _actionFailed(error)
+    }, 60000)
+  }
+
+  function findItem(key) {
+    var lists = [snapshot ? snapshot.inbox : [], snapshot ? snapshot.ci : [], snapshot ? snapshot.activity : []]
+    for (var l = 0; l < lists.length; l++) {
+      var list = Array.isArray(lists[l]) ? lists[l] : []
+      for (var i = 0; i < list.length; i++) if (list[i] && list[i].key === key) return list[i]
+    }
+    return null
+  }
+
+  function openUrl(url) {
+    var safe = Model.safeUrl(url)
+    if (safe === "") { _actionFailed({ message: strings.t("error.badLink", "That link is not a GitHub page") }); return false }
+    Qt.openUrlExternally(safe)
+    return true
+  }
+
+  // Open an item on GitHub; reading it there counts as read here too.
+  function openItem(item) {
+    if (!item) return
+    if (!openUrl(item.url)) return
+    if (item.threadId > 0 && item.unread) markRead(item, true)
+  }
+
+  function markRead(item, quietly) {
+    if (!item || !item.key) return
+    _hide(item.key)
+    request("mark_read", { key: item.key }, function(ok, data, error) {
+      if (!ok) { _unhide(item.key); _actionFailed(error) }
+      else if (!quietly) showToast(strings.t("toast.markedRead", "Marked as read"))
+    }, 30000)
+  }
+
+  function markAllRead() {
+    var stamp = Date.now()
+    var next = Object.assign({}, _hidden)
+    for (var i = 0; i < inbox.length; i++) if (inbox[i].threadId > 0) next[inbox[i].key] = stamp
+    _hidden = next
+    request("mark_all_read", {}, function(ok, data, error) {
+      if (!ok) { _hidden = ({}); _actionFailed(error) }
+      else showToast(strings.t("toast.allRead", "All caught up"))
+    }, 30000)
+  }
+
+  function muteThread(item) {
+    if (!item || !(item.threadId > 0)) return
+    _hide(item.key)
+    request("mute_thread", { key: item.key }, function(ok, data, error) {
+      if (!ok) { _unhide(item.key); _actionFailed(error) }
+      else showToast(strings.t("toast.threadMuted", "Thread muted on GitHub"))
+    }, 30000)
+  }
+
+  function snooze(item, minutes) {
+    if (!item || !item.key) return
+    _hide(item.key)
+    request("snooze", { key: item.key, minutes: minutes }, function(ok, data, error) {
+      if (!ok) { _unhide(item.key); _actionFailed(error) }
+      else showToast(strings.t("toast.snoozed", "Snoozed"))
+    }, 15000)
+  }
+
+  function dismiss(item) {
+    if (!item || !item.key) return
+    _hide(item.key)
+    request("dismiss", { key: item.key }, function(ok, data, error) {
+      if (!ok) { _unhide(item.key); _actionFailed(error) }
+    }, 15000)
+  }
+
+  function snoozeAll(minutes) {
+    request("snooze_all", { minutes: minutes }, function(ok, data, error) {
+      if (!ok) _actionFailed(error)
+      else showToast(minutes > 0 ? strings.t("toast.snoozedAll", "Notifications snoozed") : strings.t("toast.unsnoozed", "Notifications back on"))
+    }, 15000)
+  }
+
+  function rerun(item) {
+    if (!item || !(item.runId > 0) || !Model.validRepo(item.repo)) return
+    request("rerun_failed", { repo: item.repo, runId: item.runId }, function(ok, data, error) {
+      if (!ok) _actionFailed(error)
+      else showToast(strings.t("toast.rerun", "Re-running failed jobs"))
+    }, 30000)
+  }
+
+  function approve(item) {
+    if (!item || !(item.runId > 0) || !Model.validRepo(item.repo)) return
+    request("approve_run", { repo: item.repo, runId: item.runId }, function(ok, data, error) {
+      if (!ok) _actionFailed(error)
+      else { _hide(item.key); showToast(strings.t("toast.approved", "Workflow run approved")) }
+    }, 30000)
+  }
+
+  function diagnostics(callback) { request("diagnostics", {}, callback, 15000) }
+
+  // Runs tools/update.sh in a terminal: `omarchy plugin update`, then a
+  // shell restart so the new QML loads. The path is ours, never user data;
+  // a quote in it would break the shell string, so refuse that.
+  function runUpdate() {
+    if (updaterPath.indexOf("'") !== -1) { openUrl(Model.REPO_URL + "/releases"); return }
+    Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", "bash '" + updaterPath + "'"])
+  }
+
+  // Opens a terminal for `gh auth login` (interactive, needs a browser).
+  function signIn() {
+    Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation",
+                             "gh auth login --web --hostname github.com --git-protocol https"])
+    signInRecheck.restart()
+  }
+  // After a sign-in attempt, ask for a sync every 5 s for 2 minutes.
+  property int _signInChecks: 0
+  Timer {
+    id: signInRecheck
+    interval: 5000
+    repeat: true
+    onRunningChanged: if (running) root._signInChecks = 0
+    onTriggered: {
+      if (root.signedIn || ++root._signInChecks > 24) { stop(); return }
+      root.refresh(true)
+    }
+  }
+
+  function openSponsor() { Qt.openUrlExternally(Model.SPONSOR_URL) }
+  function openRepo() { Qt.openUrlExternally(Model.REPO_URL) }
+
+  // --------------------------------------------------------- notifications
+  // The backend decided an event deserves a pop-up; we word it in the
+  // user's language and hand it to omarchy-notification-send. One at a time
+  // through `notifier`, so a summary's id can be captured and replaced.
+
+  property var _notifyQueue: []
+  property string _summaryId: ""
+  property bool _notifyIsSummary: false
+  // url per notified key, so a click still opens after the item scrolled out
+  property var _notifiedUrls: ({})
+
+  function _queueNotification(data) {
+    if (!data || typeof data !== "object") return
+    if (setting("desktopNotifications", true) === false) return
+    var q = _notifyQueue.slice()
+    q.push(data)
+    if (q.length > 10) q = q.slice(q.length - 10)
+    _notifyQueue = q
+    _drainNotifications()
+  }
+
+  function _noDash(text) { return String(text).charAt(0) === "-" ? "⁠" + text : String(text) }
+
+  function _drainNotifications() {
+    if (notifier.running || _notifyQueue.length === 0) return
+    var q = _notifyQueue.slice()
+    var data = q.shift()
+    _notifyQueue = q
+    var c = Model.notificationContent(data, strings)
+    if (!c.headline) { _drainNotifications(); return }
+    var summary = data.mode !== "single"
+    var argv = ["omarchy-notification-send", "--app-name", "Pingarchy", "-g", Model.GLYPH,
+                "-u", c.urgency, "-p"]
+    if (summary && /^[0-9]{1,10}$/.test(_summaryId)) argv.push("-r", _summaryId)
+    argv.push(_noDash(c.headline))
+    if (c.body !== "") argv.push(_noDash(c.body))
+    var key = String(c.key || "")
+    if (!summary && /^[a-z_]{1,20}:[A-Za-z0-9:_.\/-]{1,180}$/.test(key)) {
+      if (c.url !== "") {
+        var urls = Object.assign({}, _notifiedUrls)
+        urls[key] = c.url
+        var keys = Object.keys(urls)
+        if (keys.length > 200) delete urls[keys[0]]
+        _notifiedUrls = urls
+      }
+      argv.push("--action", strings.t("notify.open", "Open"), "omarchy-shell", Model.PLUGIN_ID, "openItem",
+                "--action", strings.t("notify.markRead", "Mark read"), "omarchy-shell", Model.PLUGIN_ID, "markRead",
+                "--with", key)
+    } else {
+      argv.push("--action", strings.t("notify.openPanel", "Open panel"), "omarchy-shell", "shell", "summon", Model.PLUGIN_ID,
+                "--action", strings.t("notify.markAllRead", "Mark all read"), "omarchy-shell", Model.PLUGIN_ID, "markAllRead")
+    }
+    _notifyIsSummary = summary
+    notifier.command = argv
+    notifier.running = true
+  }
+
+  Process {
+    id: notifier
+    running: false
+    stdout: SplitParser {
+      onRead: function(line) {
+        var id = String(line || "").trim()
+        if (root._notifyIsSummary && /^[0-9]{1,10}$/.test(id)) root._summaryId = id
+      }
+    }
+    onRunningChanged: if (!running) Qt.callLater(root._drainNotifications)
+  }
+
+  // --------------------------------------------------------------- IPC
+  // One target for the whole shell (the service exists once), so it works
+  // the same with one bar or five. Opening the panel goes through the
+  // shell's own summon routing, which picks the right monitor.
+  Commons.ShellIpc {
+    target: Model.PLUGIN_ID
+    enabled: root.active
+
+    function openItem(key: string): string {
+      var k = String(key || "")
+      var item = root.findItem(k)
+      if (item) { root.openItem(item); return "ok" }
+      var url = root._notifiedUrls[k]
+      if (url) { root.openUrl(url); root.request("mark_read", { key: k }); return "ok" }
+      Qt.openUrlExternally(Model.NOTIFICATIONS_URL)
+      return "gone"
+    }
+    function markRead(key: string): string {
+      var k = String(key || "")
+      if (k.length === 0 || k.length > 200) return "bad key"
+      var item = root.findItem(k)
+      if (item && item.threadId > 0) root.markRead(item, true)
+      else if (item) root.dismiss(item)
+      else root.request("mark_read", { key: k })
+      return "ok"
+    }
+    function markAllRead(): string { root.markAllRead(); return "ok" }
+    function refresh(): string { root.refresh(true); return "ok" }
+    function snoozeAll(minutes: int): string {
+      var m = Math.max(0, Math.min(10080, Number(minutes) | 0))
+      root.snoozeAll(m)
+      return "ok"
+    }
+    function status(): string {
+      return JSON.stringify({
+        state: root.iconState,
+        needsYou: root.counts.needsYou | 0,
+        ci: root.counts.ci | 0,
+        ciDefaultFailing: root.counts.ciDefaultFailing === true,
+        snoozedUntil: root.quiet.snoozedUntil || 0,
+        lastSyncAt: root.sync.lastSyncAt || 0,
+        login: Model.plain(root.auth.login, 39)
+      })
+    }
+    function toggle(): void { Quickshell.execDetached(["omarchy-shell", "shell", "toggle", Model.PLUGIN_ID]) }
+    function open(): void { Quickshell.execDetached(["omarchy-shell", "shell", "summon", Model.PLUGIN_ID]) }
+    function close(): void { Quickshell.execDetached(["omarchy-shell", "shell", "hide", Model.PLUGIN_ID]) }
+  }
+
+  // --------------------------------------------------------------- process
+
+  function restartBackend() {
+    crashCount = 0
+    backendFailed = false
+    backendError = ""
+    restartTimer.stop()
+    if (backend.running) backend.running = false
+    else _startBackend()
+  }
+
+  function _startBackend() {
+    if (!active || backend.running) return
+    backendReady = false
+    backendStartedAt = Date.now()
+    backend.running = true
+  }
+
+  onActiveChanged: {
+    if (active) _startBackend()
+    else if (backend.running) backend.running = false
+  }
+  Component.onCompleted: if (active) _startBackend()
+  Component.onDestruction: {
+    restartTimer.stop()
+    backend.running = false
+  }
+
+  Process {
+    id: backend
+    command: ["python3", "-I", "-u", root.backendPath]
+    stdinEnabled: true
+    running: false
+
+    stdout: SplitParser {
+      onRead: function(line) { root._handleLine(line) }
+    }
+    stderr: SplitParser {
+      onRead: function(line) { console.warn("pingarchy backend:", Model.sanitizeText(line, 400)) }
+    }
+
+    onRunningChanged: {
+      root.backendRunning = running
+      if (running) { root._hello(); return }
+      root.backendReady = false
+      root._failAllPending(strings.t("error.backendDown", "The backend is not running"))
+      if (!root.active || root.backendFailed) return
+      var lived = Date.now() - root.backendStartedAt
+      root.crashCount = lived > 300000 ? 1 : root.crashCount + 1
+      if (root.crashCount > 5) {
+        root.backendFailed = true
+        root.backendError = strings.t("error.backendCrashed", "The backend keeps stopping. Restart it from the panel, or check ~/.local/state/pingarchy/daemon.log.")
+        return
+      }
+      restartTimer.interval = Math.min(60000, 1000 * Math.pow(2, Math.max(0, root.crashCount - 1)))
+      restartTimer.restart()
+    }
+  }
+
+  Timer {
+    id: restartTimer
+    repeat: false
+    onTriggered: root._startBackend()
+  }
+}

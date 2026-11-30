@@ -1,0 +1,274 @@
+# Pingarchy backend protocol (v1)
+
+`Service.qml` starts one backend per shell: `python3 -I -u backend/daemon.py`. They talk newline-delimited JSON (NDJSON) over the process's stdin/stdout, one JSON object per line, UTF-8, each line at most 4 MiB. stderr is for diagnostics only (never secrets). No sockets, no ports.
+
+The backend decides **what** happened and **whether** it deserves a desktop notification (toggles, quiet hours, snooze, dedupe, coalescing). The shell decides **how** it reads (translated text) and sends it with `omarchy-notification-send`, so notifications follow the user's Omarchy language like the rest of the panel.
+
+## Requests (shell → backend)
+
+```json
+{"id": "q12", "cmd": "refresh", "params": {"force": true}}
+```
+
+Every request gets exactly one reply:
+
+```json
+{"type": "reply", "id": "q12", "ok": true, "data": {}}
+{"type": "reply", "id": "q12", "ok": false, "error": {"code": "rate_limited", "message": "GitHub API rate limit reached; resets at 14:05"}}
+```
+
+Unknown commands reply `ok:false, code:"unknown_command"`. Malformed params reply `code:"bad_params"`. A malformed line (not JSON, or no string `cmd`) is logged to stderr and ignored.
+
+| cmd | params | effect |
+|---|---|---|
+| `hello` | `{"protocol": 1}` | reply `{"protocol": 1, "version": "x.y.z"}`; refuses (`code:"protocol_mismatch"`) on any other protocol number. A `snapshot` event follows. |
+| `set_config` | `{"config": Config}` | replace the whole config (see below). Unknown keys are ignored; missing keys take defaults; invalid values are clamped or defaulted, never fatal. The first `set_config` after start starts polling. |
+| `refresh` | `{"force": bool}` | sync now. `force:false` (panel opened) re-polls only notifications and PRs, each only if its last run is ≥ 30 s old (notifications: also ≥ `X-Poll-Interval`). `force:true` (refresh button) re-polls every source. Neither ever skips `Retry-After`/rate-limit blocks or an active error backoff. |
+| `set_panel_open` | `{"open": bool}` | while open: faster cadence for sources D/E and CI. |
+| `set_locked` | `{"locked": bool}` | while locked: no polling. Unlock triggers an immediate sync. |
+| `mark_read` | `{"key": str}` | item key of an inbox item. If it maps to a notification thread, `PATCH /notifications/threads/{id}`; always hides it locally until it changes again. |
+| `mark_all_read` | `{}` | `PUT /notifications` with `last_read_at` = newest seen, plus local hide of every inbox and CI item. |
+| `mute_thread` | `{"key": str}` | `PUT /notifications/threads/{id}/subscription {"ignored": true}`, then mark read. |
+| `snooze` | `{"key": str, "minutes": int}` | hide item until then (1–10080). It comes back when snooze ends or the item changes. |
+| `snooze_all` | `{"minutes": int}` | no desktop notifications until then (0 = cancel). Badge still updates. |
+| `dismiss` | `{"key": str}` | hide a non-thread item (CI run, activity entry) locally. |
+| `rerun_failed` | `{"repo": "o/r", "runId": int}` | `POST /repos/{o}/{r}/actions/runs/{id}/rerun-failed-jobs`. |
+| `approve_run` | `{"repo": "o/r", "runId": int}` | `POST /repos/{o}/{r}/actions/runs/{id}/approve` (fork PR waiting for approval). |
+| `diagnostics` | `{}` | reply with non-secret state: version, auth source, scopes, rate limit, per-source last status/time, DB path, log path. |
+| `mark_activity_seen` | `{}` | set `activitySeenAt` = now (persisted), so `counts.activityNew` becomes 0; reply `{"activitySeenAt": ms}` and a fresh `snapshot` follows. The panel sends it when the Activity tab is shown. |
+
+`repo` must match `^[A-Za-z0-9_.-]{1,39}/[A-Za-z0-9_.-]{1,100}$`; `runId` and thread ids must be positive integers below 2^53; `key` at most 200 chars. Anything else → `bad_params`.
+
+## Events (backend → shell)
+
+### `snapshot`
+
+The whole state, sent after `hello`, after each sync that changed anything, and after any command that changed state. Debounced to at most one per 250 ms.
+
+```json
+{"type": "snapshot", "data": Snapshot}
+```
+
+```jsonc
+Snapshot = {
+  "protocol": 1,
+  "version": "1.0.0",
+  "auth": {
+    "state": "checking" | "ok" | "signed_out" | "no_token",
+    "source": "gh" | "env" | "",
+    "login": "octocat",
+    "avatarUrl": "https://avatars.githubusercontent.com/u/…",   // only https://avatars.githubusercontent.com/
+    "scopes": ["repo", "read:org", "workflow", "gist"],
+    "missing": [{"feature": "sponsors", "scope": "read:user"}]   // per-feature degradation, may be empty
+  },
+  "sync": {
+    "state": "idle" | "syncing" | "offline" | "rate_limited" | "error",
+    "lastSyncAt": 1764532800000,     // ms epoch of last fully successful notifications sync, 0 = never
+    "nextSyncAt": 1764532860000,
+    "error": "",                     // short English diagnostic for the last failure, plain text
+    "retryAt": 0                     // ms epoch; set while offline/rate_limited/error backoff
+  },
+  "rate": {"remaining": 4812, "limit": 5000, "resetAt": 1764534000000},
+  "quiet": {
+    "snoozedUntil": 0,               // ms epoch, 0 = not snoozed
+    "quietHours": false,             // currently inside configured quiet hours
+    "locked": false
+  },
+  "counts": {
+    "needsYou": 3,                   // inbox items with group in NEEDS_YOU groups, not hidden
+    "ci": 1,                         // CI items with severity "error" or kind in {workflow_approval, deployment_approval}
+    "ciDefaultFailing": true,        // any ci_failed_default currently unresolved
+    "activityNew": 5                 // activity items newer than activitySeenAt
+  },
+  "inbox":    [Item, …],            // ≤ 200, newest first
+  "ci":       [Item, …],            // ≤ 100, failing/waiting first, then newest
+  "activity": [Item, …],            // ≤ 100, newest first
+  "repos":    [Repo, …],            // owned repos, ≤ 500, sorted by pushedAt desc
+  "stats": {
+    "stars": 248, "starsWeek": 12,
+    "forks": 31, "forksWeek": 2,
+    "followers": 14, "followersWeek": 1,
+    "sponsors": 2, "sponsorsWeek": 0,
+    "sponsorsAvailable": true
+  },
+  "sparks": {"o/r": [n0, …, n29]},  // star totals per day, oldest first, 30 entries, only repos with ≥1 star; ≤ 20 repos
+  "activitySeenAt": 1764532800000
+}
+
+Item = {
+  "key": "notif:123456789",         // stable id used by every command
+  "kind": Kind,
+  "group": "review" | "assigned" | "mention" | "your_repos" | "your_prs" | "ci" | "security" | "activity" | "system",
+  "repo": "octocat/hello-world",
+  "number": 142,                    // issue/PR number, 0 if none
+  "title": "Add worktree cleanup on exit",  // plain text, ≤ 300 chars, control chars stripped
+  "actor": "mira-dev",              // login, ≤ 39 chars, may be ""
+  "detail": "",                     // optional extra line, plain text ≤ 200 (e.g. "$5 / month", "build (ubuntu-latest)")
+  "url": "https://github.com/octocat/hello-world/pull/142",  // always https://github.com/…
+  "updatedAt": 1764532000000,
+  "severity": "info" | "warn" | "error" | "good",
+  "unread": true,
+  "threadId": 123456789,            // notification thread, 0 if none
+  "runId": 0,                       // Actions run, 0 if none
+  "canRerun": false,                // CI failed run the user can re-run
+  "canApprove": false               // fork run waiting for approval
+}
+
+Repo = {
+  "name": "octocat/hello-world", "private": false, "archived": false, "fork": false,
+  "stars": 64, "forks": 3, "openIssues": 5, "openPrs": 2,
+  "pushedAt": 1764530000000, "url": "https://github.com/octocat/hello-world",
+  "ci": "passing" | "failing" | "running" | "none"
+}
+```
+
+`Kind` (each is also a notification category key in `Config.levels`):
+
+| kind | group | default level | source |
+|---|---|---|---|
+| `review_requested` | review | notify | notifications `review_requested`, GraphQL `review-requested:@me` |
+| `mention` | mention | notify | notifications `mention`, `team_mention` |
+| `assign` | assigned | notify | notifications `assign`, GraphQL `assignee:@me` |
+| `issue_opened` | your_repos | notify | notification on an owned repo whose `latest_comment_url == subject.url` (thread is the issue itself) |
+| `pr_opened` | your_repos | notify | same, PullRequest |
+| `comment` | your_repos | badge | other Issue/PR/Discussion threads (`comment`, `author`, `subscribed`, `state_change`, `manual`) |
+| `changes_requested` | your_prs | notify | GraphQL `author:@me is:open is:pr`, `reviewDecision == CHANGES_REQUESTED` |
+| `merge_conflict` | your_prs | notify | same, `mergeable == CONFLICTING` |
+| `pr_approved` | your_prs | notify | same, `reviewDecision == APPROVED` and checks not failing |
+| `ci_failed_default` | ci | notify | Actions run on the repo's default branch, conclusion `failure`/`timed_out`/`startup_failure`; also `ci_activity` threads whose title says failed on the default branch |
+| `ci_failed_pr` | ci | notify | failed run on any other branch, tag or release ref of an owned repo, only while the branch heads an open PR (one of yours, or listed in the run's `pull_requests`) or you triggered it < 48 h ago; or your PR's `statusCheckRollup == FAILURE` |
+| `ci_recovered` | ci | notify | newest run of a workflow+branch succeeded after a notified failure (for `ci_activity` threads: workflow+branch parsed from the title) |
+| `workflow_approval` | ci | notify | run `status == action_required` (fork PR) |
+| `deployment_approval` | ci | notify | notifications `approval_requested`, or run `status == waiting` with pending deployments the user can approve |
+| `security_alert` | security | notify | notifications `security_alert` / subject `RepositoryVulnerabilityAlert`, `RepositoryDependabotAlertsThread`, `SecretScanningAlert`, `CodeScanningAlert` |
+| `release` | activity | off | subject `Release` |
+| `discussion` | activity | badge | subject `Discussion` not matched above |
+| `star` | activity | badge | star count delta + `stargazers(orderBy STARRED_AT)` |
+| `fork` | activity | badge | fork count delta + `forks(orderBy CREATED_AT)` |
+| `follower` | activity | badge | `GET /user/followers` diff |
+| `sponsor_new` | activity | notify | `sponsorsActivities` `NEW_SPONSORSHIP` |
+| `sponsor_cancel` | activity | badge | `CANCELLED_SPONSORSHIP` |
+| `sponsor_tier` | activity | notify | `TIER_CHANGE` |
+| `milestone` | activity | notify | repo star total crosses 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000 |
+| `system` | system | notify | signed out, missing scope, repeated failures (each once until resolved) |
+
+Inbox = groups review, assigned, mention, your_repos, your_prs, security. CI tab = group ci. Activity tab = group activity. `counts.needsYou` counts unread, unhidden inbox items whose level is not `off`.
+
+### `notify`
+
+```json
+{"type": "notify", "data": {
+  "mode": "single" | "summary" | "away",
+  "items": [Item, …],                 // single: exactly 1; summary/away: up to 5 examples
+  "counts": {"review_requested": 2, "issue_opened": 1},   // summary/away: all events rolled in
+  "total": 3,
+  "urgent": false                     // true when any item is ci_failed_default or security_alert
+}}
+```
+
+Rules the backend applies before emitting:
+
+1. Level must be `notify` for the item's kind, `desktopNotifications` true, not snoozed, not muted (repo, CI-of-repo, org filter, bot filter, draft filter).
+2. Every event key is emitted at most once ever (`seen_events` table), across restarts.
+3. **Baseline:** the first successful sync of a source, and a repo seen for the first time, record everything as seen and emit nothing.
+4. Inside quiet hours: hold events; when quiet hours end emit one `away` notify with everything held (unless `urgent` and `quietHoursAllowUrgent`).
+5. After a gap of more than 24 h since the last successful sync, everything new rolls into one `summary`.
+6. More than 3 eligible events in one sync → one `summary`.
+7. CI flap: a failure whose run is re-run and succeeds within 120 s is not emitted. `ci_recovered` only follows a failure that was emitted.
+8. Star events with `starMode` `digest` are held and emitted as one `summary` of kind `star` at most every `starDigestHours` hours; `milestones` emits only `milestone`; `each` emits each star; `off` emits nothing (badge still counts).
+
+The shell sends the notification and replaces the previous summary with `-r` (same notification id), so summaries never stack.
+
+### `log`
+
+`{"type": "log", "data": {"level": "warn", "message": "…"}}`: optional, plain text, for the panel's diagnostics view.
+
+## Config (shell → backend via `set_config`)
+
+```jsonc
+Config = {
+  "desktopNotifications": true,
+  "levels": {"review_requested": "notify", "comment": "badge", …},   // per Kind: "notify" | "badge" | "off"; missing → default table above
+  "quietHoursEnabled": false,
+  "quietHoursStart": "22:00",             // HH:MM local time; may wrap midnight
+  "quietHoursEnd": "08:00",
+  "quietHoursAllowUrgent": false,
+  "pollIntervalSec": 60,                  // 60–3600; GitHub's X-Poll-Interval is a floor
+  "ciRepoActivityDays": 30,               // 1–365: only repos pushed within this window are polled for CI
+  "ignoreBots": true,
+  "botLogins": ["dependabot[bot]", "renovate[bot]", "github-actions[bot]"],  // extra entries appended by user, ≤ 50
+  "ignoreDrafts": false,
+  "starMode": "digest",                   // each | digest | milestones | off
+  "starDigestHours": 24,                  // 1–168
+  "mutedRepos": ["owner/name"],           // ≤ 500; no inbox, CI or activity items, no notifications
+  "mutedCiRepos": ["owner/name"],         // ≤ 500; CI items hidden, no CI notifications
+  "excludeOrgs": ["some-org"],            // ≤ 100, owner logins
+  "onlyOrgs": [],                         // when non-empty, only these owners
+  "githubStatusCheck": false
+}
+```
+
+## Storage
+
+`$XDG_STATE_HOME/pingarchy/` (default `~/.local/state/pingarchy/`), mode `0700`:
+
+- `state.db`: SQLite, WAL, mode `0600`. Tables: `meta(key, value)` incl. `schema_version`; `http_cache(url, etag, last_modified, body, fetched_at)`; `seen_events(key, first_seen)`; `hidden(key, until, updated_at)`; `snapshots(repo, day, stars, forks)`; `followers(login)`; `baseline(source)`; `held(key, payload, created_at)`; `kv_state(key, value)`.
+- `daemon.log`: rotated at 1 MiB × 3, token-scrubbed.
+
+Never stored: tokens or any `Authorization` header.
+
+## Security invariants
+
+- Only `https://api.github.com` receives the token. Redirects to any other host are refused. 30 s connect/read timeouts, 5 MiB body cap.
+- Every string that leaves the backend (items, error replies, scopes) is bounded and stripped of Unicode categories Cc, Cf and Cs (controls, zero-width/bidi/format characters incl. U+00AD, U+061C, U+180E, U+200D, tags U+E0000–E007F); newlines become spaces. URLs are rebuilt from validated repo/number/run ids, never passed through from the API.
+- Output lines are written as UTF-8 bytes regardless of the process locale.
+- No subprocess other than `gh auth token` (argv list, 10 s timeout). The token is read from its stdout and kept only in memory.
+
+## Backend notes
+
+Decisions the backend made where the spec above left room. None of them change a message shape.
+
+**Commands**
+- `mark_activity_seen` was added (see table). It also tolerates an optional `at` (ms, clamped to now). `activitySeenAt` starts at the backend's first-run time, so history from before install is never "new".
+- Remote commands (`mark_read`, `mark_all_read`, `mute_thread`) hide the item locally at once (a snapshot follows right away) and reply once the GitHub call finishes. A failed call replies `ok:false` but the local hide stays.
+- `mute_thread` on a key that is not a notification thread replies `bad_params`.
+- `refresh` replies `{"queued": true}`. While the client is blocked by `Retry-After`/rate-limit reset it replies `ok:false, code:"rate_limited"`.
+- In a locked-out second instance (see below), remote commands reply `code:"busy"`. Local commands still answer.
+- Error codes besides the ones above: `github_error`, `offline`, `signed_out`, `no_token`, `forbidden`, `not_found`, `server_error`, `bad_response` (from remote commands).
+
+**Snapshot and sync state**
+- Items whose level is `off` are left out of the lists entirely (and do not count).
+- While auth is `signed_out`/`no_token`, `sync.state` stays `idle`; `auth.state` tells the story.
+- The single-instance lockout snapshot has `sync.state:"error"`, `sync.error:"Another Pingarchy backend is running"`, and no polling.
+- A notification thread and a GraphQL hit for the same review request or assignment show once in the inbox; the notification item wins.
+
+**Notify policy**
+- `system` items are only ever sent via `notify`, never in a list. Their `title` is English text and `detail` holds the condition id: `signed_out`, `missing_scope:<feature>` or `sync_failing` (5 consecutive notification-source failures). Each fires once until the condition clears.
+- Star notifications follow `starMode`. The `star` level only gates visibility (`off` = hidden and silent). `milestone` needs level `notify` and `starMode != "off"`. The threshold is in `number` and in `detail`.
+- The 24 h gap rule rolls into a summary only when there are at least 2 events. A single event stays `single`.
+- Snoozed (`snooze_all`) events are dropped. Quiet-hours events are held and released as one `away` summary once both quiet hours and snooze are over. Held items that are no longer visible (read, hidden, filtered) are dropped from that release.
+- Review/assign events found by both the notifications and the GraphQL source are deduplicated with a 24 h alias on `{kind}:{repo}#{number}`.
+- Events for filtered items (muted repo, org filter, bot, draft) are recorded as seen silently, so unmuting later never replays them.
+- The CI flap window uses the run's `updated_at` + 120 s. A failure that a re-run replaces within that window is never notified, and neither is its recovery.
+
+**Sources**
+- `ci_activity` threads on repos that the Actions source polls are ignored (the Actions source is authoritative). On other repos only failure titles on the default branch (or any branch, as `ci_failed_pr`, dropped once older than 48 h unless the branch heads one of your open PRs) become items. When a repo's default branch is unknown, `main` and `master` count as default. A failure thread with a newer success thread for the same workflow+branch is resolved (no item; inside the flap window not notified either).
+- CI polling is tiered: repos pushed in the last 24 h, with running workflows or a pending flap check poll at the normal CI cadence (180 s, 60 s with the panel open); other repos inside `ciRepoActivityDays` at most every 15 min. At most 60 repos per cycle, ETag/304 throughout.
+- Failed runs on non-default refs that are neither PR heads nor your own recent (< 48 h) runs are left out of the CI list and do not make a repo `failing`. An item kept only by the 48 h rule disappears when it ages out, even before the next poll.
+- The PR `statusCheckRollup` path for `ci_failed_pr` is skipped for repos the Actions source polls.
+- The "new repo is a baseline" rule applies to CI runs and repo stats, not to notifications.
+- Invitation threads (`RepositoryInvitation`) map to `comment` with the `/invitations` URL.
+- For new `issue_opened`/`pr_opened` threads the backend fetches the issue/PR (at most 10 per sync) to fill `actor` and draft state, so the bot and draft filters work. Other notification items have `actor: ""`.
+- `canRerun` is true when token scopes are unknown (fine-grained tokens send no `X-OAuth-Scopes`); GitHub decides on the actual call.
+- Star/fork actors come from the latest 10 stargazers/forks of each repo whose count rose (one batched GraphQL query per 20 repos), so a jump of more than 10 between syncs names only 10. The follower diff compares the complete login set (every page of `/user/followers`, ETag per page) up to 5000 followers; above that no follower events are derived. The first complete set after an upgrade is a silent baseline.
+- A repo that returns an API error for its runs is skipped for that cycle; the other repos still poll.
+- A failed author lookup for a new issue/PR (5xx, bad JSON) keeps the item without `actor` and is retried next sync; it never fails the notifications source.
+- The notifications list commits page 1's ETag only after every page arrived, so a failed later page cannot turn into a 304 that hides new threads.
+- A token GitHub answered 401 for is not used again for 10 minutes, then retried (a 401 can be transient); a different token is picked up at once.
+- Scheduling runs on wall time (it lines up with GitHub's reset/`Retry-After`/`updated_at`); a backward wall-clock step, detected against the monotonic clock, shifts all pending due times so polling never stalls. The worker thread survives any exception; uncaught thread exceptions go to the scrubbed log.
+- `githubStatusCheck` is accepted and stored but does nothing in v1 (it would need a host other than api.github.com).
+
+**Storage**
+- Extra columns beyond the list above: `hidden.hidden_at`, `held.bucket` (`away` or `digest`), `followers.first_seen`, `baseline.at`.
+- A corrupt DB is moved to `state.db.corrupt-<ts>`, and a DB with a newer schema to `state.db.newer-<ts>`. Both start fresh with a silent rebaseline.
+- `PINGARCHY_STATE_DIR` overrides the state directory. `PINGARCHY_FAKE_FIXTURES` (tests only) swaps the network for a fixture-driven fake transport and logs that loudly.

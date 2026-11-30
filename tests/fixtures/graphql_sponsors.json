@@ -1,0 +1,12 @@
+{
+  "data": {
+    "viewer": {
+      "sponsorshipsAsMaintainer": {"totalCount": 1},
+      "sponsorsActivities": {"nodes": [
+        {"action": "NEW_SPONSORSHIP", "timestamp": "2026-11-20T10:00:00Z",
+         "sponsor": {"__typename": "User", "login": "generous-dev"},
+         "sponsorsTier": {"name": "$5 a month", "monthlyPriceInDollars": 5}}
+      ]}
+    }
+  }
+}

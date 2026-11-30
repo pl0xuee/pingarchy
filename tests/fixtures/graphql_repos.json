@@ -1,0 +1,20 @@
+{
+  "data": {
+    "viewer": {
+      "login": "pl0xuee",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/254787548?v=4",
+      "followers": {"totalCount": 2},
+      "repositories": {
+        "pageInfo": {"hasNextPage": false, "endCursor": "Y3Vyc29yOjI="},
+        "nodes": [
+          {"nameWithOwner": "pl0xuee/kvistcode", "stargazerCount": 9, "forkCount": 1, "isPrivate": false, "isArchived": false,
+           "isFork": false, "pushedAt": "2026-11-29T12:00:00Z", "defaultBranchRef": {"name": "main"},
+           "issues": {"totalCount": 3}, "pullRequests": {"totalCount": 1}},
+          {"nameWithOwner": "pl0xuee/old-thing", "stargazerCount": 0, "forkCount": 0, "isPrivate": true, "isArchived": true,
+           "isFork": false, "pushedAt": "2024-01-01T00:00:00Z", "defaultBranchRef": {"name": "master"},
+           "issues": {"totalCount": 0}, "pullRequests": {"totalCount": 0}}
+        ]
+      }
+    }
+  }
+}

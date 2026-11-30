@@ -1,0 +1,559 @@
+import unittest
+
+import support
+from support import Harness, iso, ok, run, thread
+from backend import engine as engine_mod
+from backend.protocol import CommandError
+
+
+def keys(items):
+    return [i["key"] for i in items]
+
+
+class EngineTestCase(unittest.TestCase):
+    def setUp(self):
+        self.h = Harness()
+
+    def tearDown(self):
+        self.h.close()
+
+    def first_sync(self):
+        self.h.sync()
+        self.assertEqual(self.h.take(), [], "baseline must not notify")
+
+
+class BaselineAndDedupe(EngineTestCase):
+    def test_first_sync_is_silent_and_builds_snapshot(self):
+        self.first_sync()
+        snap = self.h.snapshot()
+        self.assertEqual(snap["auth"]["state"], "ok")
+        self.assertEqual(snap["auth"]["login"], "pl0xuee")
+        self.assertEqual(snap["sync"]["state"], "idle")
+        self.assertEqual(snap["sync"]["lastSyncAt"], int(support.NOW * 1000))
+        inbox = {i["key"]: i for i in snap["inbox"]}
+        self.assertEqual(set(inbox), {"notif:9000000001", "notif:9000000002", "notif:9000000003",
+                                      "pr:acme/widgets#5:changes_requested"})
+        self.assertEqual(inbox["notif:9000000001"]["kind"], "review_requested")
+        self.assertEqual(inbox["notif:9000000001"]["url"], "https://github.com/acme/widgets/pull/42")
+        self.assertEqual(inbox["notif:9000000002"]["kind"], "mention")
+        self.assertEqual(inbox["notif:9000000003"]["kind"], "issue_opened")
+        self.assertEqual(inbox["notif:9000000003"]["group"], "your_repos")
+        # markup-shaped title passes through untouched (no HTML escaping)
+        self.assertEqual(inbox["notif:9000000003"]["title"], "<img src=https://evil.invalid/x> <b>bold</b> &amp; friends")
+        self.assertEqual(snap["counts"]["needsYou"], 4)
+        self.assertEqual(snap["counts"]["ci"], 0)
+        self.assertEqual([r["name"] for r in snap["repos"]], ["pl0xuee/kvistcode", "pl0xuee/old-thing"])
+        self.assertEqual(snap["repos"][0]["ci"], "passing")
+        self.assertEqual(snap["stats"]["stars"], 9)
+        self.assertEqual(snap["stats"]["followers"], 2)
+        self.assertEqual(snap["stats"]["sponsors"], 1)
+        self.assertEqual(len(snap["sparks"]["pl0xuee/kvistcode"]), 30)
+        # release defaults to off -> not listed; sponsor history present but not "new"
+        self.assertEqual([i["kind"] for i in snap["activity"]], ["sponsor_new"])
+        self.assertEqual(snap["counts"]["activityNew"], 0)
+        for lst in ("inbox", "ci", "activity"):
+            for it in snap[lst]:
+                self.assertTrue(it["url"].startswith("https://github.com/"))
+
+    def test_new_item_notifies_once_and_never_again_across_restart(self):
+        self.first_sync()
+        self.h.set_data(lambda d: d["notifications"].insert(0, thread(9000000010, "mention", "Ping!")))
+        self.h.sync()
+        out = self.h.take()
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["mode"], "single")
+        self.assertEqual(out[0]["items"][0]["key"], "notif:9000000010")
+        self.assertFalse(out[0]["urgent"])
+        self.h.sync()
+        self.assertEqual(self.h.take(), [])
+        self.h.restart()
+        self.h.sync()
+        self.assertEqual(self.h.take(), [])
+        # an updated thread is a new event
+        self.h.set_data(lambda d: d["notifications"][0].update(updated_at="2026-11-30T11:30:00Z"))
+        self.h.sync()
+        self.assertEqual(len(self.h.take()), 1)
+
+    def test_burst_becomes_one_summary(self):
+        self.first_sync()
+
+        def add(d):
+            for i in range(4):
+                d["notifications"].insert(0, thread(9100 + i, "mention", f"m{i}", number=100 + i))
+        self.h.set_data(add)
+        self.h.sync()
+        out = self.h.take()
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["mode"], "summary")
+        self.assertEqual(out[0]["total"], 4)
+        self.assertEqual(out[0]["counts"], {"mention": 4})
+
+    def test_gap_over_24h_rolls_into_summary(self):
+        self.first_sync()
+        self.h.clock.advance(25 * 3600)
+
+        def add(d):
+            d["notifications"].insert(0, thread(9200, "mention", "a", number=1))
+            d["notifications"].insert(0, thread(9201, "assign", "b", number=2))
+        self.h.set_data(add)
+        self.h.sync()
+        out = self.h.take()
+        self.assertEqual([p["mode"] for p in out], ["summary"])
+        self.assertEqual(out[0]["total"], 2)
+
+    def test_review_request_deduped_between_notifications_and_graphql(self):
+        self.first_sync()
+        snap = self.h.snapshot()
+        self.assertEqual(sum(1 for i in snap["inbox"] if i["number"] == 42), 1)
+
+        def add(d):
+            d["notifications"].insert(0, thread(9300, "review_requested", "Review me", stype="PullRequest",
+                                                number=77))
+            d["prs"]["data"]["review"]["nodes"].append({
+                "__typename": "PullRequest", "number": 77, "title": "Review me", "updatedAt": "2026-11-30T11:00:00Z",
+                "isDraft": False, "author": {"__typename": "User", "login": "mira-dev"},
+                "repository": {"nameWithOwner": "acme/widgets"}})
+        self.h.set_data(add)
+        self.h.sync()
+        out = self.h.take()
+        self.assertEqual(sum(p["total"] for p in out), 1)
+
+
+class Filters(EngineTestCase):
+    def add_thread(self, t):
+        self.h.set_data(lambda d: d["notifications"].insert(0, t))
+
+    def test_muted_repo(self):
+        self.h.engine.cmd_set_config({"mutedRepos": ["acme/widgets"]})
+        self.first_sync()
+        self.assertFalse(any(i["repo"] == "acme/widgets" for i in self.h.snapshot()["inbox"]))
+        self.add_thread(thread(9400, "mention"))
+        self.h.sync()
+        self.assertEqual(self.h.take(), [])
+        # unmuting later does not replay the old event
+        self.h.engine.cmd_set_config({})
+        self.h.sync()
+        self.assertEqual(self.h.take(), [])
+        self.assertIn("notif:9400", keys(self.h.snapshot()["inbox"]))
+
+    def test_org_filters(self):
+        self.h.engine.cmd_set_config({"excludeOrgs": ["acme"]})
+        self.first_sync()
+        self.assertEqual({i["repo"] for i in self.h.snapshot()["inbox"]}, {"pl0xuee/kvistcode"})
+        self.h.engine.cmd_set_config({"onlyOrgs": ["acme"]})
+        self.assertEqual({i["repo"] for i in self.h.snapshot()["inbox"]}, {"acme/widgets"})
+
+    def _opened_pr(self, author, draft=False):
+        def add(d):
+            d["notifications"].insert(0, thread(9500, "subscribed", "Bump lodash", repo="pl0xuee/kvistcode",
+                                                stype="PullRequest", number=13, opened=True))
+            d["extra_routes"] = [{"method": "GET", "path": "/repos/pl0xuee/kvistcode/pulls/13",
+                                  "responses": [ok({"number": 13, "user": {"login": author}, "draft": draft})]}]
+        self.h.set_data(add)
+
+    def test_bot_filter(self):
+        self.first_sync()
+        self._opened_pr("dependabot[bot]")
+        self.h.sync()
+        self.assertEqual(self.h.take(), [])
+        self.assertNotIn("notif:9500", keys(self.h.snapshot()["inbox"]))
+        self.h.engine.cmd_set_config({"ignoreBots": False})
+        item = next(i for i in self.h.snapshot()["inbox"] if i["key"] == "notif:9500")
+        self.assertEqual((item["kind"], item["actor"]), ("pr_opened", "dependabot[bot]"))
+
+    def test_human_pr_opened_notifies_with_actor(self):
+        self.first_sync()
+        self._opened_pr("mira-dev")
+        self.h.sync()
+        out = self.h.take()
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["items"][0]["actor"], "mira-dev")
+        self.assertEqual(out[0]["items"][0]["kind"], "pr_opened")
+
+    def test_draft_filter(self):
+        self.h.engine.cmd_set_config({"ignoreDrafts": True})
+        self.first_sync()
+        self._opened_pr("mira-dev", draft=True)
+        self.h.sync()
+        self.assertEqual(self.h.take(), [])
+        self.assertNotIn("notif:9500", keys(self.h.snapshot()["inbox"]))
+
+    def test_muted_ci_repo(self):
+        self.h.engine.cmd_set_config({"mutedCiRepos": ["pl0xuee/kvistcode"]})
+        self.first_sync()
+        self.h.set_data(lambda d: d["runs"]["pl0xuee/kvistcode"]["workflow_runs"].insert(
+            0, run(7000000050, updated=iso(support.NOW - 3600))))
+        self.h.sync()
+        self.assertEqual(self.h.take(), [])
+        self.assertEqual(self.h.snapshot()["ci"], [])
+
+    def test_level_off_hides(self):
+        self.h.engine.cmd_set_config({"levels": {"mention": "off"}})
+        self.first_sync()
+        self.assertNotIn("notif:9000000002", keys(self.h.snapshot()["inbox"]))
+
+
+class CiTests(EngineTestCase):
+    def set_runs(self, runs):
+        self.h.set_data(lambda d: d["runs"]["pl0xuee/kvistcode"].update(workflow_runs=runs))
+
+    def test_failure_emitted_after_flap_window_then_recovered(self):
+        self.first_sync()
+        fail = run(7000000002, updated=iso(self.h.clock() - 30), number=41)
+        self.set_runs([fail])
+        self.h.sync()
+        self.assertEqual(self.h.take(), [], "held for the 120 s flap window")
+        self.assertEqual(self.h.engine.diagnostics()["pendingCiFailures"], 1)
+        snap = self.h.snapshot()
+        self.assertTrue(snap["counts"]["ciDefaultFailing"])
+        item = snap["ci"][0]
+        self.assertEqual((item["kind"], item["runId"], item["canRerun"]), ("ci_failed_default", 7000000002, True))
+        self.assertEqual(item["url"], "https://github.com/pl0xuee/kvistcode/actions/runs/7000000002")
+        self.assertEqual(snap["repos"][0]["ci"], "failing")
+        self.h.clock.advance(100)
+        self.h.sync()
+        out = self.h.take()
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["items"][0]["kind"], "ci_failed_default")
+        self.assertTrue(out[0]["urgent"])
+        # newer run of the same workflow+branch succeeds -> recovered
+        self.h.clock.advance(300)
+        self.set_runs([run(7000000003, "success", number=42, updated=iso(self.h.clock() - 10)), fail])
+        self.h.sync()
+        out = self.h.take()
+        self.assertEqual([p["items"][0]["kind"] for p in out], ["ci_recovered"])
+        snap = self.h.snapshot()
+        self.assertFalse(snap["counts"]["ciDefaultFailing"])
+        self.assertIn("recovered:7000000003", keys(snap["ci"]))
+
+    def test_flap_rerun_success_is_suppressed(self):
+        self.first_sync()
+        self.set_runs([run(7000000004, updated=iso(self.h.clock() - 20), number=43)])
+        self.h.sync()
+        self.assertEqual(self.h.take(), [])
+        self.h.clock.advance(40)
+        self.set_runs([run(7000000004, status="in_progress", attempt=2, number=43, updated=iso(self.h.clock()))])
+        self.h.sync()
+        self.assertEqual(self.h.engine.diagnostics()["pendingCiFailures"], 0)
+        self.assertIn("pl0xuee/kvistcode", self.h.engine.ci_fast_due)  # watch the running job
+        self.h.clock.advance(40)
+        self.set_runs([run(7000000004, "success", attempt=2, number=43, updated=iso(self.h.clock()))])
+        self.h.sync()
+        self.h.clock.advance(200)
+        self.h.sync()
+        self.assertEqual(self.h.take(), [], "no failure and no recovered for a flap")
+
+    def test_old_failure_on_feature_branch_is_ci_failed_pr(self):
+        self.first_sync()
+        self.set_runs([run(7000000005, branch="feature/x", updated=iso(self.h.clock() - 3600))])
+        self.h.sync()
+        out = self.h.take()
+        self.assertEqual(out[0]["items"][0]["kind"], "ci_failed_pr")
+        self.assertFalse(out[0]["urgent"])
+
+    def test_fork_pr_on_main_is_not_default(self):
+        self.first_sync()
+        self.set_runs([run(7000000006, branch="main", head_repo="stranger/kvistcode",
+                           updated=iso(self.h.clock() - 3600))])
+        self.h.sync()
+        self.assertEqual(self.h.take()[0]["items"][0]["kind"], "ci_failed_pr")
+
+    def test_workflow_approval(self):
+        self.first_sync()
+        self.set_runs([run(7000000007, status="action_required", updated=iso(self.h.clock() - 60))])
+        self.h.sync()
+        out = self.h.take()
+        item = out[0]["items"][0]
+        self.assertEqual((item["kind"], item["canApprove"]), ("workflow_approval", True))
+        self.assertEqual(self.h.snapshot()["counts"]["ci"], 1)
+
+    def test_baseline_failure_does_not_notify_or_recover(self):
+        self.set_runs([run(7000000008, updated=iso(self.h.clock() - 3600), number=10)])
+        self.first_sync()
+        self.set_runs([run(7000000009, "success", number=11, updated=iso(self.h.clock()))])
+        self.h.sync()
+        self.assertEqual(self.h.take(), [])
+
+    def test_ci_activity_failure_on_unpolled_repo(self):
+        self.first_sync()
+        self.h.set_data(lambda d: d["notifications"].insert(0, {
+            "id": "9600", "unread": True, "reason": "ci_activity", "updated_at": iso(self.h.clock() - 600),
+            "subject": {"title": "CI workflow run failed for main branch", "url": None,
+                        "latest_comment_url": None, "type": "CheckSuite"},
+            "repository": {"full_name": "acme/tooling", "owner": {"login": "acme"}}}))
+        self.h.sync()
+        out = self.h.take()
+        item = out[0]["items"][0]
+        self.assertEqual((item["kind"], item["url"], item["detail"]),
+                         ("ci_failed_default", "https://github.com/acme/tooling/actions", "CI · main"))
+
+    def test_round_robin_cap(self):
+        names = [f"pl0xuee/r{i:02d}" for i in range(70)]
+
+        def mutate(d):
+            d["repos"]["data"]["viewer"]["repositories"]["nodes"] = [
+                {"nameWithOwner": n, "stargazerCount": 0, "forkCount": 0, "isPrivate": False, "isArchived": False,
+                 "isFork": False, "pushedAt": iso(support.NOW - 3600 - i), "defaultBranchRef": {"name": "main"},
+                 "issues": {"totalCount": 0}, "pullRequests": {"totalCount": 0}} for i, n in enumerate(names)]
+            d["runs"] = {}
+            d["extra_routes"] = [{"method": "GET", "path": "/repos/",
+                                  "responses": [ok({"total_count": 0, "workflow_runs": []})]}]
+        self.h.set_data(mutate)
+        self.h.sync()
+        polled = {c["url"].split("/repos/")[1].split("/actions")[0] for c in self.h.transport.calls
+                  if "/actions/runs" in c["url"]}
+        self.assertEqual(len(polled), 60)
+        self.h.transport.calls.clear()
+        self.h.clock.advance(200)
+        self.h.engine.src["ci"].forced = True
+        self.h.engine.tick()
+        polled2 = {c["url"].split("/repos/")[1].split("/actions")[0] for c in self.h.transport.calls
+                   if "/actions/runs" in c["url"]}
+        self.assertEqual(len(polled2), 60)
+        self.assertEqual(polled | polled2, set(names))
+
+
+class Maintainer(EngineTestCase):
+    def grow(self, stars=12, forks=1):
+        self.h.clock.advance(600)
+        now = self.h.clock()
+
+        def mutate(d):
+            d["repos"]["data"]["viewer"]["repositories"]["nodes"][0]["stargazerCount"] = stars
+            d["repos"]["data"]["viewer"]["repositories"]["nodes"][0]["forkCount"] = forks
+            d["people"] = {"data": {"r0": {
+                "stargazers": {"edges": [
+                    {"starredAt": iso(now - 60 * i), "node": {"login": f"fan{i}"}} for i in range(5)]},
+                "forks": {"nodes": [{"nameWithOwner": "forker/kvistcode", "createdAt": iso(now - 30),
+                                     "owner": {"login": "forker"}}]},
+            }}}
+        self.h.set_data(mutate)
+
+    def test_star_digest_and_milestone(self):
+        self.first_sync()
+        self.grow(12)
+        self.h.sync()
+        out = self.h.take()
+        self.assertEqual([p["items"][0]["kind"] for p in out], ["milestone"])
+        self.assertEqual(out[0]["items"][0]["number"], 10)
+        snap = self.h.snapshot()
+        stars = [i for i in snap["activity"] if i["kind"] == "star"]
+        self.assertEqual(sorted(i["actor"] for i in stars), ["fan0", "fan1", "fan2"])  # only the 3 new ones
+        self.assertEqual(snap["counts"]["activityNew"], 4)  # 3 stars + milestone
+        self.h.engine.cmd_mark_activity_seen()
+        self.assertEqual(self.h.snapshot()["counts"]["activityNew"], 0)
+        # digest fires after starDigestHours
+        self.h.clock.advance(24 * 3600 + 1)
+        self.h.engine.tick()
+        digest = [p for p in self.h.take() if p["counts"].get("star")]
+        self.assertEqual(len(digest), 1)
+        self.assertEqual(digest[0]["counts"], {"star": 3})
+
+    def test_star_each_mode(self):
+        self.h.engine.cmd_set_config({"starMode": "each"})
+        self.first_sync()
+        self.grow(10)
+        self.h.sync()
+        out = self.h.take()
+        # 9 -> 10: one new star plus the 10-star milestone, both as singles
+        self.assertEqual(sorted(p["items"][0]["kind"] for p in out), ["milestone", "star"])
+
+    def test_fork_and_follower_and_sponsor(self):
+        self.first_sync()
+        self.grow(9, forks=2)
+
+        def more(d):
+            d["followers"].append({"login": "carol"})
+            d["sponsors"]["data"]["viewer"]["sponsorsActivities"]["nodes"].insert(0, {
+                "action": "NEW_SPONSORSHIP", "timestamp": iso(support.NOW - 100),
+                "sponsor": {"__typename": "User", "login": "kind-soul"},
+                "sponsorsTier": {"name": "$10 a month", "monthlyPriceInDollars": 10}})
+        self.h.set_data(more)
+        self.h.sync()
+        out = self.h.take()
+        kinds = [p["items"][0]["kind"] for p in out]
+        self.assertEqual(kinds, ["sponsor_new"])  # fork + follower are badge-only
+        self.assertEqual(out[0]["items"][0]["detail"], "$10 / month · $10 a month")
+        acts = {i["kind"] for i in self.h.snapshot()["activity"]}
+        self.assertTrue({"fork", "follower", "sponsor_new"} <= acts)
+
+    def test_new_repo_is_baselined(self):
+        self.first_sync()
+
+        def mutate(d):
+            d["repos"]["data"]["viewer"]["repositories"]["nodes"].append(
+                {"nameWithOwner": "pl0xuee/brand-new", "stargazerCount": 300, "forkCount": 4, "isPrivate": False,
+                 "isArchived": False, "isFork": False, "pushedAt": iso(support.NOW), "defaultBranchRef": {"name": "main"},
+                 "issues": {"totalCount": 0}, "pullRequests": {"totalCount": 0}})
+            d["runs"]["pl0xuee/brand-new"] = {"workflow_runs": [run(7100, updated=iso(support.NOW - 3600),
+                                                                    head_repo="pl0xuee/brand-new")]}
+        self.h.set_data(mutate)
+        self.h.sync()
+        self.assertEqual(self.h.take(), [])
+
+
+class StatesAndCommands(EngineTestCase):
+    def all_routes(self, response):
+        self.h.set_routes([{"method": "GET", "path": "", "responses": [response]},
+                           {"method": "POST", "path": "", "responses": [response]}])
+
+    def test_offline_then_recovery(self):
+        self.first_sync()
+        self.all_routes({"error": "offline"})
+        self.h.sync()
+        snap = self.h.snapshot()
+        self.assertEqual(snap["sync"]["state"], "offline")
+        self.assertEqual(snap["sync"]["retryAt"], int((self.h.clock() + 30) * 1000))
+        n = len(self.h.transport.calls)
+        self.h.clock.advance(10)
+        self.h.engine.tick()
+        self.assertEqual(len(self.h.transport.calls), n, "no traffic before the retry time")
+        self.h.set_data()
+        self.h.clock.advance(25)
+        self.h.engine.tick()
+        self.assertEqual(self.h.transport.calls[n]["url"].split("?")[0], "https://api.github.com/notifications")
+        self.assertEqual(self.h.snapshot()["sync"]["state"], "idle")
+        self.assertFalse(self.h.engine.offline)
+
+    def test_server_error_backoff(self):
+        self.first_sync()
+        self.all_routes({"status": 502, "headers": {}, "text": "bad"})
+        self.h.sync()
+        st = self.h.engine.src["notifications"]
+        self.assertEqual(st.failures, 1)
+        self.assertTrue(self.h.clock() + 3.7 <= st.backoff_until <= self.h.clock() + 6.3)
+        snap = self.h.snapshot()
+        self.assertEqual(snap["sync"]["state"], "error")
+        self.assertIn("502", snap["sync"]["error"])
+        self.assertEqual(len(snap["inbox"]), 4, "last good data is kept")
+        delays = [engine_mod.backoff_delay(n) for n in range(1, 15)]
+        self.assertTrue(all(3.7 <= d <= 900 for d in delays))
+        self.assertGreaterEqual(engine_mod.backoff_delay(20), 675)
+
+    def test_repeated_failures_raise_system_notification_once(self):
+        self.first_sync()
+        self.all_routes({"status": 500, "headers": {}, "text": "x"})
+        self.h.sync()
+        for _ in range(7):
+            self.h.clock.advance(1000)  # past each backoff window
+            self.h.engine.tick()
+        self.assertGreaterEqual(self.h.engine.src["notifications"].failures, 5)
+        sys_notes = [p for p in self.h.take() if p["items"][0]["kind"] == "system"]
+        self.assertEqual(len(sys_notes), 1)
+        self.assertEqual(sys_notes[0]["items"][0]["detail"], "sync_failing")
+
+    def test_401_signs_out_and_notifies_once(self):
+        self.first_sync()
+        self.all_routes({"status": 401, "headers": {}, "json": {"message": "Bad credentials"}})
+        self.h.sync()
+        self.h.sync()
+        snap = self.h.snapshot()
+        self.assertEqual(snap["auth"]["state"], "signed_out")
+        notes = self.h.take()
+        self.assertEqual([p["items"][0]["detail"] for p in notes], ["signed_out"])
+        self.h.clock.advance(60)
+        self.h.engine.tick()
+        self.assertEqual(self.h.take(), [])
+
+    def test_rate_limited_state_and_refresh(self):
+        self.first_sync()
+        self.all_routes({"status": 403, "headers": {"Retry-After": "300"}, "json": {"message": "secondary rate limit"}})
+        self.h.sync()
+        snap = self.h.snapshot()
+        self.assertEqual(snap["sync"]["state"], "rate_limited")
+        self.assertEqual(snap["sync"]["retryAt"], int((self.h.clock() + 300) * 1000))
+        with self.assertRaises(CommandError) as cm:
+            self.h.engine.cmd_refresh(True)
+        self.assertEqual(cm.exception.code, "rate_limited")
+
+    def test_low_budget_stretches_everything_but_notifications(self):
+        self.h.set_routes([{"method": "GET", "path": "/notifications",
+                            "responses": [ok([], {"X-RateLimit-Remaining": "100"})]}])
+        self.h.client.get("https://api.github.com/notifications?all=false")
+        self.assertEqual(self.h.engine.interval("prs"), 720)
+        self.assertEqual(self.h.engine.interval("followers"), 7200)
+        self.assertEqual(self.h.engine.interval("notifications"), 60)
+        self.h.engine.cmd_set_panel_open(True)
+        self.assertEqual(self.h.engine.interval("ci"), 240)
+
+    def test_panel_open_speeds_up(self):
+        self.assertEqual(self.h.engine.interval("prs"), 180)
+        self.h.engine.cmd_set_panel_open(True)
+        self.assertEqual(self.h.engine.interval("prs"), 60)
+        self.assertEqual(self.h.engine.interval("ci"), 60)
+        self.assertEqual(self.h.engine.interval("repos"), 600)
+
+    def test_locked_pauses_polling(self):
+        self.first_sync()
+        self.h.engine.cmd_set_locked(True)
+        n = len(self.h.transport.calls)
+        self.h.clock.advance(3600)
+        self.h.engine.tick()
+        self.assertEqual(len(self.h.transport.calls), n)
+        self.assertTrue(self.h.snapshot()["quiet"]["locked"])
+        self.h.engine.cmd_set_locked(False)
+        self.h.engine.tick()
+        self.assertGreater(len(self.h.transport.calls), n)
+
+    def test_dismiss_and_reappear_on_update(self):
+        self.first_sync()
+        self.h.engine.cmd_dismiss("notif:9000000002")
+        self.assertNotIn("notif:9000000002", keys(self.h.snapshot()["inbox"]))
+        self.assertEqual(self.h.snapshot()["counts"]["needsYou"], 3)
+        self.h.set_data(lambda d: d["notifications"][1].update(updated_at="2026-11-30T11:59:00Z"))
+        self.h.sync()
+        self.assertIn("notif:9000000002", keys(self.h.snapshot()["inbox"]))
+
+    def test_snooze_item_expires(self):
+        self.first_sync()
+        self.h.engine.cmd_snooze("notif:9000000001", 60)
+        self.assertNotIn("notif:9000000001", keys(self.h.snapshot()["inbox"]))
+        self.h.clock.advance(61 * 60)
+        self.assertIn("notif:9000000001", keys(self.h.snapshot()["inbox"]))
+
+    def test_snooze_all_blocks_notifications(self):
+        self.first_sync()
+        data = self.h.engine.cmd_snooze_all(30)
+        self.assertEqual(data["snoozedUntil"], int((self.h.clock() + 1800) * 1000))
+        self.h.set_data(lambda d: d["notifications"].insert(0, thread(9700, "mention")))
+        self.h.sync()
+        self.assertEqual(self.h.take(), [])
+        self.assertEqual(self.h.snapshot()["quiet"]["snoozedUntil"], data["snoozedUntil"])
+        self.h.engine.cmd_snooze_all(0)
+        self.assertEqual(self.h.snapshot()["quiet"]["snoozedUntil"], 0)
+
+    def test_mark_all_read_hides_and_returns_newest(self):
+        self.first_sync()
+        newest = self.h.engine.local_mark_all_read()
+        self.assertEqual(newest, "2026-11-30T10:00:00Z")
+        snap = self.h.snapshot()
+        self.assertEqual(snap["inbox"], [])
+        self.assertEqual(snap["counts"]["needsYou"], 0)
+
+    def test_thread_id_of(self):
+        self.assertEqual(self.h.engine.thread_id_of("notif:123"), 123)
+        self.assertEqual(self.h.engine.thread_id_of("run:123"), 0)
+        self.assertEqual(self.h.engine.thread_id_of("notif:abc"), 0)
+
+    def test_sponsors_degrade_on_missing_scope(self):
+        def mutate(d):
+            d["sponsors"] = {"data": {"viewer": None}, "errors": [
+                {"type": "INSUFFICIENT_SCOPES", "path": ["viewer", "sponsorsActivities"], "message": "needs read:user"}]}
+        self.h.set_data(mutate)
+        self.h.sync()
+        snap = self.h.snapshot()
+        self.assertFalse(snap["stats"]["sponsorsAvailable"])
+        self.assertEqual(snap["auth"]["missing"], [{"feature": "sponsors", "scope": "read:user"}])
+        self.assertEqual(snap["sync"]["state"], "idle", "other features keep working")
+        self.assertEqual(len(snap["inbox"]), 4)
+
+    def test_diagnostics_has_no_token(self):
+        self.first_sync()
+        d = self.h.engine.diagnostics()
+        self.assertNotIn(support.TOKEN, repr(d))
+        self.assertEqual(d["version"], "0.1.0")
+        self.assertIn("notifications", d["sources"])
+
+
+if __name__ == "__main__":
+    unittest.main()

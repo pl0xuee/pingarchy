@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Pingarchy mockup (Nebula theme)</title>
+<style>
+  /* Colors from ~/.local/state/omarchy/current/theme/colors.toml (Nebula). */
+  :root {
+    --bg: #0a1621; --bg-dark: #07111a; --bg-light: #122433;
+    --fg: #cbd8da; --fg-dim: #5a7480; --fg-bright: #eaf4f4; --fg-warm: #e6d6c3;
+    --accent: #4fc3c7; --selection: #1b3d4d; --muted: #3c5866;
+    --red: #c0563d; --yellow: #d3a061; --green: #7fb894; --coral: #f0895a; --bright-yellow: #f2c97e;
+    --border: linear-gradient(135deg, #4fc3c7ee, #9fd8c0ee 50%, #f0895aee);
+    --radius: 14px;
+    --mono: "JetBrainsMono Nerd Font", "JetBrains Mono", monospace;
+    --sans: "Liberation Sans", "Noto Sans", sans-serif;
+    --row: color-mix(in srgb, var(--fg) 4%, transparent);
+    --row-hi: color-mix(in srgb, var(--fg) 9%, transparent);
+    --sep: color-mix(in srgb, var(--fg) 11%, transparent);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; }
+  body {
+    font-family: var(--mono); color: var(--fg); font-size: 14px;
+    background: #050c13 url("WALLPAPER") right top / 3440px auto no-repeat;
+    position: relative; overflow: hidden;
+  }
+  .g { font-family: var(--mono); font-style: normal; }
+
+  /* ---------- Bar ---------- */
+  .bar { position: absolute; top: 0; right: 0; height: 36px; display: flex; align-items: center; gap: 4px; padding: 0 14px; }
+  .bar .ic { width: 34px; height: 34px; display: grid; place-items: center; font-size: 17px; color: var(--fg); position: relative; }
+  .bar .txt { font-size: 14px; padding: 0 2px; }
+  .bar .shield { color: var(--accent); }
+  .bar .ic.active::after { content: ""; position: absolute; bottom: 3px; left: 9px; right: 9px; height: 2px; border-radius: 2px; background: var(--accent); }
+  .porch { color: var(--accent) !important; text-shadow: 0 0 10px color-mix(in srgb, var(--accent) 70%, transparent); }
+  .badge { position: absolute; top: 3px; right: 1px; min-width: 15px; height: 15px; padding: 0 4px; border-radius: 8px; font-size: 10px; font-weight: 700; line-height: 15px; text-align: center; color: var(--bg-dark); background: var(--accent); }
+  .badge.urgent { background: var(--red); color: var(--fg-bright); }
+
+  /* ---------- Panel ---------- */
+  .panel { position: absolute; width: 520px; border-radius: var(--radius); padding: 2px; background: var(--border); box-shadow: 0 18px 50px rgba(0,0,0,.45); }
+  .panel > .in { background: var(--bg); border-radius: calc(var(--radius) - 2px); overflow: hidden; }
+  .hero { display: flex; align-items: center; gap: 16px; padding: 20px 20px 16px; }
+  .hero .mark { font-size: 30px; color: var(--accent); width: 36px; text-align: center; text-shadow: 0 0 14px color-mix(in srgb, var(--accent) 60%, transparent); }
+  .hero h1 { font-size: 18px; font-weight: 700; color: var(--fg-bright); letter-spacing: .3px; }
+  .hero h1 .for { font-weight: 400; color: var(--fg-dim); font-size: 14px; }
+  .hero .sub { margin-top: 5px; font-size: 11.5px; letter-spacing: 1.6px; color: var(--fg-dim); text-transform: uppercase; }
+  .hero .sub b { color: var(--accent); font-weight: 600; } .hero .sub .r { color: var(--coral); }
+  .hero .acts { margin-left: auto; display: flex; gap: 6px; }
+  .hero .acts span { width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center; background: var(--row); color: var(--fg); font-size: 16px; }
+  .tabs { display: flex; gap: 4px; margin: 0 16px 6px; padding: 4px; border-radius: 11px; background: var(--bg-dark); }
+  .tabs span { flex: 1; text-align: center; padding: 7px 0; border-radius: 8px; font-size: 12.5px; color: var(--fg-dim); }
+  .tabs span.on { background: var(--selection); color: var(--fg-bright); }
+  .tabs .n { display: inline-block; margin-left: 5px; padding: 0 5px; border-radius: 6px; font-size: 10.5px; background: color-mix(in srgb, var(--accent) 22%, transparent); color: var(--accent); }
+  .tabs .n.r { background: color-mix(in srgb, var(--red) 30%, transparent); color: var(--coral); }
+  .sep { height: 1px; background: var(--sep); margin: 8px 0; }
+  .sh { font-size: 11.5px; letter-spacing: 1.4px; color: var(--fg-dim); padding: 10px 20px 8px; text-transform: uppercase; display: flex; justify-content: space-between; }
+  .rows { padding: 0 12px; display: flex; flex-direction: column; gap: 3px; }
+  .row { display: flex; align-items: center; gap: 13px; padding: 10px 12px; border-radius: 10px; }
+  .row.cur { background: var(--row-hi); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fg) 14%, transparent); }
+  .row .ri { width: 20px; text-align: center; font-size: 16px; color: var(--fg-dim); }
+  .row .body { flex: 1; min-width: 0; }
+  .row .t { font-size: 13.5px; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row .m { font-size: 11.5px; color: var(--fg-dim); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row .m .repo { color: color-mix(in srgb, var(--accent) 85%, var(--fg)); }
+  .chip { font-size: 10.5px; padding: 3px 7px; border-radius: 6px; letter-spacing: .4px; white-space: nowrap; background: var(--row); color: var(--fg-dim); }
+  .chip.a { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+  .chip.r { color: var(--coral); background: color-mix(in srgb, var(--red) 22%, transparent); }
+  .chip.y { color: var(--bright-yellow); background: color-mix(in srgb, var(--yellow) 18%, transparent); }
+  .chip.gr { color: var(--green); background: color-mix(in srgb, var(--green) 16%, transparent); }
+  .ri.a { color: var(--accent); } .ri.r { color: var(--coral); } .ri.y { color: var(--yellow); } .ri.gr { color: var(--green); } .ri.w { color: var(--bright-yellow); }
+  .rowacts { display: none; gap: 4px; } .row.cur .rowacts { display: flex; } .row.cur .chip { display: none; }
+  .rowacts span { font-size: 11px; color: var(--fg-dim); padding: 3px 6px; border-radius: 6px; background: var(--row); }
+  .rowacts kbd { font-family: var(--mono); color: var(--accent); margin-right: 3px; }
+  .foot { display: flex; align-items: center; gap: 10px; padding: 12px 20px 14px; font-size: 11.5px; color: var(--fg-dim); border-top: 1px solid var(--sep); margin-top: 10px; }
+  .foot .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
+  .foot .spon { margin-left: auto; color: var(--coral); }
+  .foot .spon .g { margin-right: 5px; }
+
+  /* Activity */
+  .tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; padding: 4px 16px 4px; }
+  .tile { background: var(--row); border-radius: 10px; padding: 11px 12px; }
+  .tile .k { font-size: 10.5px; letter-spacing: 1.2px; color: var(--fg-dim); text-transform: uppercase; }
+  .tile .v { font-size: 20px; color: var(--fg-bright); margin-top: 5px; font-weight: 700; }
+  .tile .d { font-size: 11px; margin-top: 2px; color: var(--green); } .tile .d.z { color: var(--fg-dim); }
+  .spark { display: flex; align-items: center; gap: 12px; padding: 7px 20px; font-size: 13px; }
+  .spark .name { width: 170px; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .spark svg { flex: 1; height: 24px; }
+  .spark .num { width: 58px; text-align: right; color: var(--fg-dim); font-size: 12px; } .spark .num b { color: var(--green); font-weight: 600; }
+
+  /* Settings */
+  .set { display: flex; align-items: center; gap: 12px; padding: 8px 12px; border-radius: 10px; font-size: 13px; }
+  .set.cur { background: var(--row-hi); }
+  .set .lbl { flex: 1; } .set .lbl small { display: block; color: var(--fg-dim); font-size: 11px; margin-top: 2px; }
+  .seg { display: flex; padding: 3px; gap: 2px; border-radius: 8px; background: var(--bg-dark); }
+  .seg span { font-size: 11px; padding: 4px 9px; border-radius: 6px; color: var(--fg-dim); }
+  .seg span.on { background: var(--selection); color: var(--fg-bright); }
+  .seg span.on.off { background: color-mix(in srgb, var(--muted) 60%, transparent); color: var(--fg); }
+  .tog { width: 38px; height: 22px; border-radius: 11px; background: var(--muted); position: relative; }
+  .tog::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: var(--fg); }
+  .tog.on { background: color-mix(in srgb, var(--accent) 55%, var(--bg)); } .tog.on::after { left: 19px; background: var(--fg-bright); }
+  .val { font-size: 12px; color: var(--fg); background: var(--bg-dark); padding: 5px 9px; border-radius: 7px; }
+
+  /* Toast (matches omarchy notification card) */
+  .toast { position: absolute; width: 500px; border-radius: var(--radius); padding: 2px; background: var(--border); box-shadow: 0 14px 40px rgba(0,0,0,.4); }
+  .toast > .in { background: var(--bg); border-radius: calc(var(--radius) - 2px); }
+  .toast .top { display: flex; gap: 22px; padding: 22px 24px 18px; align-items: center; }
+  .toast .top .g { font-size: 30px; color: var(--fg-bright); width: 34px; text-align: center; }
+  .toast h3 { font-family: var(--sans); font-size: 17px; color: var(--fg-bright); font-weight: 700; }
+  .toast p { font-family: var(--sans); font-size: 16px; color: var(--fg); margin-top: 5px; }
+  .toast .btns { display: flex; border-top: 1px solid var(--sep); }
+  .toast .btns span { flex: 1; text-align: center; padding: 13px 0; font-size: 14px; color: var(--fg); }
+  .toast .btns span + span { border-left: 1px solid var(--sep); }
+
+  .cap { position: absolute; font-size: 12px; letter-spacing: 1.6px; text-transform: uppercase; color: var(--fg-bright); text-shadow: 0 1px 6px #000; }
+
+  /* States strip */
+  .states { position: absolute; display: flex; gap: 10px; }
+  .state { width: 150px; padding: 12px 10px 10px; border-radius: 12px; background: color-mix(in srgb, var(--bg) 82%, transparent); border: 1px solid var(--sep); text-align: center; }
+  .state .ic { width: 34px; height: 34px; margin: 0 auto; position: relative; display: grid; place-items: center; font-size: 18px; }
+  .state .l { font-size: 11px; color: var(--fg); margin-top: 8px; line-height: 1.35; }
+  .ov { position: absolute; bottom: 2px; right: 0; font-size: 11px; }
+
+  .scene { display: none; } body.s1 .s1, body.s2 .s2 { display: block; }
+</style>
+</head>
+<body>
+<script>document.body.className = (location.hash.slice(1) || "s1");</script>
+
+<!-- Bar (both scenes) -->
+<div class="bar">
+  <div class="ic g">&#xF053;</div><div class="txt">US</div>
+  <div class="ic g shield">&#xF0565;</div>
+  <div class="ic g">&#xF16B;</div>
+  <div class="ic g">&#xF0379;</div>
+  <div class="ic g porch active">&#xF0437;<span class="badge">3</span></div>
+  <div class="ic g">&#xF06A9;</div>
+  <div class="ic g">&#xF00AF;</div>
+  <div class="ic g">&#xF0128;</div>
+  <div class="ic g">&#xF057E;</div>
+  <div class="ic g">&#xF0379;</div>
+</div>
+
+<!-- ================= Scene 1: Inbox + toast ================= -->
+<div class="scene s1">
+  <div class="panel" style="top:44px; right:276px;">
+    <div class="in">
+      <div class="hero">
+        <div class="mark g">&#xF0437;</div>
+        <div>
+          <h1>Pingarchy</h1>
+          <div class="sub"><b>3 need you</b> · <span class="r">1 CI failing</span></div>
+        </div>
+        <div class="acts"><span class="g">&#xF0450;</span><span class="g">&#xF012C;</span></div>
+      </div>
+      <div class="tabs">
+        <span class="on">Inbox<i class="n">3</i></span><span>CI<i class="n r">1</i></span><span>Activity</span><span>Repos</span><span class="g">&#xF0493;</span>
+      </div>
+
+      <div class="sh"><span>Review requests</span></div>
+      <div class="rows">
+        <div class="row cur">
+          <div class="ri g a">&#xF407;</div>
+          <div class="body"><div class="t">Add worktree cleanup on exit</div><div class="m"><span class="repo">kvistcode#142</span> · mira-dev · 12m</div></div>
+          <span class="chip a">review</span>
+          <div class="rowacts"><span><kbd>⏎</kbd>open</span><span><kbd>m</kbd>read</span><span><kbd>s</kbd>snooze</span></div>
+        </div>
+      </div>
+
+      <div class="sh"><span>Your repos</span></div>
+      <div class="rows">
+        <div class="row">
+          <div class="ri g gr">&#xF41B;</div>
+          <div class="body"><div class="t">Kill switch stays on after disconnect</div><div class="m"><span class="repo">proton-for-omarchy#88</span> · arch-user · 1h</div></div>
+          <span class="chip">new issue</span>
+        </div>
+        <div class="row">
+          <div class="ri g">&#xF41F;</div>
+          <div class="body"><div class="t">"@pl0xuee could you take a look at the pack loader?"</div><div class="m"><span class="repo">griddown#31</span> · tilecrafter · 3h</div></div>
+          <span class="chip">mention</span>
+        </div>
+      </div>
+
+      <div class="sh"><span>Needs intervention</span></div>
+      <div class="rows">
+        <div class="row">
+          <div class="ri g r">&#xF0159;</div>
+          <div class="body"><div class="t">build (ubuntu-latest) failed on main</div><div class="m"><span class="repo">kvistcode</span> · CI · 4m</div></div>
+          <span class="chip r">failed</span>
+        </div>
+        <div class="row">
+          <div class="ri g y">&#xF051F;</div>
+          <div class="body"><div class="t">Fork PR #91 is waiting for workflow approval</div><div class="m"><span class="repo">proton-for-omarchy</span> · first-time contributor · 25m</div></div>
+          <span class="chip y">approve</span>
+        </div>
+      </div>
+
+      <div class="foot"><span class="dot"></span>synced 20s ago · API 4,812 / 5,000<span class="spon"><span class="g">&#xF02D1;</span>Sponsor</span></div>
+    </div>
+  </div>
+
+  <div class="cap" style="top:60px; right:850px;">Desktop notification</div>
+  <div class="toast" style="top:84px; right:850px;">
+    <div class="in">
+      <div class="top"><div class="g">&#xF0437;</div><div><h3>kvistcode · CI failed</h3><p>build (ubuntu-latest) failed on main</p></div></div>
+      <div class="btns"><span>Open</span><span>Mark read</span></div>
+    </div>
+  </div>
+  <div class="toast" style="top:270px; right:850px;">
+    <div class="in">
+      <div class="top"><div class="g">&#xF0437;</div><div><h3>4 new things</h3><p>2 review requests · 1 issue · 1 mention</p></div></div>
+      <div class="btns"><span>Open panel</span><span>Mark all read</span></div>
+    </div>
+  </div>
+  <div class="cap" style="top:450px; right:850px; width:500px; text-transform:none; letter-spacing:.2px; color:var(--fg); opacity:1; line-height:1.5; background:color-mix(in srgb, var(--bg) 85%, transparent); padding:10px 14px; border-radius:10px;">Bursts roll into one summary card. Quiet hours hold them back and show one "While you were away" card afterwards.</div>
+
+  <div class="cap" style="top:530px; right:850px;">Bar icon states</div>
+  <div class="states" style="top:556px; right:850px;">
+    <div class="state"><div class="ic g">&#xF0437;</div><div class="l">All clear</div></div>
+    <div class="state"><div class="ic g porch">&#xF0437;<span class="badge">3</span></div><div class="l">Needs you</div></div>
+    <div class="state"><div class="ic g" style="color:var(--coral)">&#xF0437;<span class="badge urgent">1</span></div><div class="l">CI failing on main</div></div>
+  </div>
+  <div class="states" style="top:660px; right:850px;">
+    <div class="state"><div class="ic g" style="color:var(--fg-dim)">&#xF0437;<span class="ov g" style="color:var(--fg-dim)">&#xF04B2;</span></div><div class="l">Snoozed / quiet hours</div></div>
+    <div class="state"><div class="ic g" style="color:var(--fg-dim); opacity:.6">&#xF0437;</div><div class="l">Offline / stale</div></div>
+    <div class="state"><div class="ic g">&#xF0437;<span class="ov g" style="color:var(--bright-yellow)">&#xF0026;</span></div><div class="l">Sign-in needed</div></div>
+  </div>
+</div>
+
+<!-- ================= Scene 2: Activity + Settings ================= -->
+<div class="scene s2">
+  <div class="cap" style="top:762px; right:830px;">Activity tab</div>
+  <div class="panel" style="top:44px; right:822px;">
+    <div class="in">
+      <div class="hero">
+        <div class="mark g">&#xF0437;</div>
+        <div><h1>Pingarchy</h1><div class="sub"><b>+12 stars this week</b> · all CI green</div></div>
+        <div class="acts"><span class="g">&#xF0450;</span><span class="g">&#xF012C;</span></div>
+      </div>
+      <div class="tabs"><span>Inbox</span><span>CI</span><span class="on">Activity</span><span>Repos</span><span class="g">&#xF0493;</span></div>
+      <div class="tiles">
+        <div class="tile"><div class="k">Stars</div><div class="v">248</div><div class="d">+12 wk</div></div>
+        <div class="tile"><div class="k">Forks</div><div class="v">31</div><div class="d">+2 wk</div></div>
+        <div class="tile"><div class="k">Followers</div><div class="v">14</div><div class="d">+1 wk</div></div>
+        <div class="tile"><div class="k">Sponsors</div><div class="v">2</div><div class="d z">±0 wk</div></div>
+      </div>
+      <div class="sh"><span>Stars · 30 days</span></div>
+      <div class="spark"><span class="name">proton-for-omarchy</span>
+        <svg viewBox="0 0 200 24" preserveAspectRatio="none"><polyline fill="none" stroke="#4fc3c7" stroke-width="1.8" points="0,21 20,20 40,20 60,18 80,17 100,15 120,14 140,10 160,8 180,5 200,2"/></svg>
+        <span class="num"><b>+9</b> 112</span></div>
+      <div class="spark"><span class="name">kvistcode</span>
+        <svg viewBox="0 0 200 24" preserveAspectRatio="none"><polyline fill="none" stroke="#4fc3c7" stroke-width="1.8" points="0,20 20,20 40,19 60,19 80,17 100,17 120,16 140,16 160,14 180,14 200,12"/></svg>
+        <span class="num"><b>+3</b> 64</span></div>
+      <div class="spark"><span class="name">griddown</span>
+        <svg viewBox="0 0 200 24" preserveAspectRatio="none"><polyline fill="none" stroke="#4fc3c7" stroke-width="1.8" points="0,14 40,14 80,14 120,14 160,14 200,14"/></svg>
+        <span class="num">41</span></div>
+      <div class="sep"></div>
+      <div class="sh"><span>Recent</span></div>
+      <div class="rows">
+        <div class="row"><div class="ri g w">&#xF0538;</div><div class="body"><div class="t">proton-for-omarchy reached 100 stars</div><div class="m">milestone · 2d</div></div></div>
+        <div class="row"><div class="ri g" style="color:var(--coral)">&#xF02D1;</div><div class="body"><div class="t">nightowl-dev started sponsoring you</div><div class="m">$5 / month · 3d</div></div><span class="chip gr">sponsor</span></div>
+        <div class="row"><div class="ri g w">&#xF04CE;</div><div class="body"><div class="t">nova-k, rustacean42 and 4 others starred</div><div class="m"><span class="repo">proton-for-omarchy</span> · today</div></div></div>
+        <div class="row"><div class="ri g">&#xF402;</div><div class="body"><div class="t">hyprfan forked kvistcode</div><div class="m">5h</div></div></div>
+      </div>
+      <div class="foot"><span class="dot"></span>synced 20s ago · API 4,812 / 5,000<span class="spon"><span class="g">&#xF02D1;</span>Sponsor</span></div>
+    </div>
+  </div>
+
+  
+  <div class="panel" style="top:44px; right:276px;">
+    <div class="in">
+      <div class="hero">
+        <div class="mark g">&#xF0437;</div>
+        <div><h1>Pingarchy</h1><div class="sub">notification settings</div></div>
+      </div>
+      <div class="tabs"><span>Inbox</span><span>CI</span><span>Activity</span><span>Repos</span><span class="g on">&#xF0493;</span></div>
+      <div class="rows" style="padding-top:6px">
+        <div class="set"><div class="lbl">Desktop notifications<small>Off keeps the badge, no pop-ups</small></div><div class="tog on"></div></div>
+        <div class="set"><div class="lbl">Quiet hours<small>Held back, summarized after</small></div><span class="val">22:00 – 08:00</span><div class="tog on"></div></div>
+      </div>
+      <div class="sh"><span>Needs you</span></div>
+      <div class="rows">
+        <div class="set cur"><div class="lbl">Review requests</div><div class="seg"><span class="on">Notify</span><span>Badge</span><span>Off</span></div></div>
+        <div class="set"><div class="lbl">Mentions</div><div class="seg"><span class="on">Notify</span><span>Badge</span><span>Off</span></div></div>
+        <div class="set"><div class="lbl">New issues on my repos</div><div class="seg"><span class="on">Notify</span><span>Badge</span><span>Off</span></div></div>
+        <div class="set"><div class="lbl">Comments on threads</div><div class="seg"><span>Notify</span><span class="on">Badge</span><span>Off</span></div></div>
+      </div>
+      <div class="sh"><span>CI</span></div>
+      <div class="rows">
+        <div class="set"><div class="lbl">Failed on main</div><div class="seg"><span class="on">Notify</span><span>Badge</span><span>Off</span></div></div>
+        <div class="set"><div class="lbl">Recovered</div><div class="seg"><span class="on">Notify</span><span>Badge</span><span>Off</span></div></div>
+      </div>
+      <div class="sh"><span>Activity</span></div>
+      <div class="rows">
+        <div class="set"><div class="lbl">Stars<small>Daily digest + milestones</small></div><div class="seg"><span>Notify</span><span class="on">Badge</span><span>Off</span></div></div>
+        <div class="set"><div class="lbl">Sponsors</div><div class="seg"><span class="on">Notify</span><span>Badge</span><span>Off</span></div></div>
+        <div class="set"><div class="lbl">Releases on watched repos</div><div class="seg"><span>Notify</span><span>Badge</span><span class="on off">Off</span></div></div>
+        <div class="set"><div class="lbl">Ignore bots<small>dependabot, renovate, github-actions</small></div><div class="tog on"></div></div>
+      </div>
+      <div class="foot">Pingarchy 1.0.0 · <span class="g" style="color:var(--bright-yellow)">&#xF04CE;</span> Star on GitHub<span class="spon"><span class="g">&#xF02D1;</span>Sponsor</span></div>
+    </div>
+  </div>
+</div>
+</body>
+</html>

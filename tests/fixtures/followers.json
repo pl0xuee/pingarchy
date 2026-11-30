@@ -1,0 +1,4 @@
+[
+  {"login": "alice", "id": 1, "type": "User", "avatar_url": "https://avatars.githubusercontent.com/u/1?v=4"},
+  {"login": "bob", "id": 2, "type": "User", "avatar_url": "https://avatars.githubusercontent.com/u/2?v=4"}
+]

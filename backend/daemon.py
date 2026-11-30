@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""Pingarchy backend daemon. Started by Service.qml as:
+
+    python3 -I -u backend/daemon.py
+
+NDJSON over stdin/stdout (docs/PROTOCOL.md). Threads:
+  main      reads stdin commands (exits on EOF / SIGTERM)
+  worker    scheduler: runs due sources, emits notify events
+  actions   network write actions (mark read, re-run, ...) so they never wait for a sync
+  snapshot  debounced snapshot writer (≤ 1 per 250 ms, identical snapshots skipped)
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+# -I (isolated mode) does not put the script's directory on sys.path; add the
+# plugin root explicitly so `backend` resolves to this package and nothing else.
+_HERE = os.path.dirname(os.path.realpath(__file__))
+_ROOT = os.path.dirname(_HERE)
+if sys.path[:1] != [_ROOT]:
+    sys.path.insert(0, _ROOT)
+
+import fcntl  # noqa: E402
+import json  # noqa: E402
+import queue  # noqa: E402
+import signal  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+
+from backend import logsetup  # noqa: E402
+from backend.auth import Auth  # noqa: E402
+from backend.engine import Engine  # noqa: E402
+from backend.httpclient import ApiError, GitHubClient, RateLimited, UrllibTransport  # noqa: E402
+from backend.protocol import (  # noqa: E402
+    MAX_LINE,
+    CommandError,
+    Emitter,
+    parse_line,
+    reply_err,
+    reply_ok,
+    validate,
+)
+from backend.store import DB_NAME, SCHEMA_VERSION, Store, open_store  # noqa: E402
+from backend.version import PROTOCOL, VERSION  # noqa: E402
+
+LOCKOUT_MSG = "Another Pingarchy backend is running"
+
+
+def _lock_wait() -> float:
+    try:
+        return min(30.0, max(0.0, float(os.environ.get("PINGARCHY_LOCK_WAIT", "4"))))
+    except ValueError:
+        return 4.0
+
+
+LOCK_WAIT_S = _lock_wait()
+LOCK_RETRY_S = 3.0
+WORKER_ERROR_SLEEP = 2.0
+REMOTE = frozenset({"mark_read", "mark_all_read", "mute_thread", "rerun_failed", "approve_run"})
+
+
+def install_excepthook(log) -> None:
+    """Log uncaught exceptions in any thread through the scrubbing logger
+    (never the default hook, which prints raw tracebacks to stderr)."""
+
+    def hook(args) -> None:
+        if args.exc_type is SystemExit:
+            return
+        name = args.thread.name if args.thread is not None else "?"
+        log.error("uncaught exception in thread %s", name,
+                  exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+
+    threading.excepthook = hook
+
+
+def state_dir() -> str:
+    override = os.environ.get("PINGARCHY_STATE_DIR")
+    if override:
+        base = os.path.abspath(os.path.expanduser(override))
+    else:
+        xdg = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+        base = os.path.join(os.path.abspath(xdg), "pingarchy")
+    os.makedirs(base, mode=0o700, exist_ok=True)
+    os.chmod(base, 0o700)
+    return base
+
+
+class Snapshotter(threading.Thread):
+    def __init__(self, engine, emitter, stop):
+        super().__init__(name="snapshot", daemon=True)
+        self.engine, self.emitter, self.stop = engine, emitter, stop
+        self.event = threading.Event()
+        self.force = False
+        self.last_line = None
+        self.last_at = 0.0
+
+    def request(self, force: bool = False) -> None:
+        if force:
+            self.force = True
+        self.event.set()
+
+    def run(self) -> None:
+        log = logsetup.get()
+        while not self.stop.is_set():
+            self.event.wait(1.0)
+            if self.stop.is_set():
+                return
+            if not self.event.is_set():
+                continue
+            try:
+                self._once()
+            except Exception:
+                # nothing may end this thread: the panel would freeze silently
+                log.exception("snapshot failed")
+                self.last_at = time.monotonic()
+
+    def _once(self) -> None:
+        wait = self.last_at + 0.25 - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        self.event.clear()
+        force, self.force = self.force, False
+        snap = self.engine.snapshot()
+        line = json.dumps(snap, sort_keys=True, ensure_ascii=False)
+        if not force and line == self.last_line:
+            return
+        self.last_line = line
+        self.last_at = time.monotonic()
+        self.emitter.send({"type": "snapshot", "data": snap})
+
+
+class Daemon:
+    def __init__(self):
+        os.umask(0o077)
+        self.stop = threading.Event()
+        self.dir = state_dir()
+        self.log_path = os.path.join(self.dir, "daemon.log")
+        self.log = logsetup.setup(self.log_path)
+        install_excepthook(self.log)
+        self.emitter = Emitter(sys.stdout.buffer, on_broken=self.stop.set)
+        self.lockout = ""
+        self._lock_fd = self._take_lock()
+        db_note = ""
+        if self.lockout:
+            self.store = Store(":memory:")
+            self.store.migrate()
+        else:
+            self.store, db_note = open_store(self.dir)
+            if db_note:
+                self.log.warning("%s", db_note)
+
+        fake_dir = os.environ.get("PINGARCHY_FAKE_FIXTURES")
+        if fake_dir:
+            # Test-only fake transport. Never active without the env var.
+            from backend.fake import FakeTransport
+
+            transport = FakeTransport.from_dir(fake_dir, log_path=os.path.join(self.dir, "fake-requests.log"))
+            self.auth = Auth(providers=[("env", transport.token)])
+            self.log.warning("FAKE TRANSPORT ACTIVE (PINGARCHY_FAKE_FIXTURES)")
+        else:
+            transport = UrllibTransport()
+            self.auth = Auth()
+        self.client = GitHubClient(transport, self.auth, self.store)
+        self.engine = Engine(
+            self.store, self.client, self.auth,
+            on_notify=lambda p: self.emitter.send({"type": "notify", "data": p}),
+            on_change=lambda: self.snap.request(),
+            lockout=self.lockout,
+            paths={"state_dir": self.dir, "db": os.path.join(self.dir, DB_NAME), "log": self.log_path},
+            db_note=db_note,
+        )
+        self.snap = Snapshotter(self.engine, self.emitter, self.stop)
+        self.actions: queue.Queue = queue.Queue()
+        self.db_note = db_note
+
+    def _lock_path(self) -> str:
+        return os.path.join(self.dir, "daemon.lock")
+
+    def _try_lock(self):
+        fd = os.open(self._lock_path(), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return None
+        return fd
+
+    def _take_lock(self):
+        # A plugin reload starts the new backend while the old one is still
+        # exiting, so give the previous holder a moment before giving up.
+        deadline = time.monotonic() + LOCK_WAIT_S
+        fd = self._try_lock()
+        while fd is None and time.monotonic() < deadline:
+            time.sleep(0.2)
+            fd = self._try_lock()
+        if fd is None:
+            self.lockout = LOCKOUT_MSG
+            self.log.warning("%s; not polling", LOCKOUT_MSG)
+            return None
+        os.ftruncate(fd, 0)
+        os.write(fd, str(os.getpid()).encode())
+        return fd
+
+    def lock_watch(self) -> None:
+        """Locked out: once the other backend is gone, exit so the shell
+        restarts us as the primary instance (with a fresh store)."""
+        while not self.stop.wait(LOCK_RETRY_S):
+            fd = self._try_lock()
+            if fd is None:
+                continue
+            os.close(fd)
+            self.log.info("previous backend exited; restarting to take over")
+            os.kill(os.getpid(), signal.SIGTERM)
+            return
+
+    # ------------------------------------------------------------ threads
+
+    def worker(self) -> None:
+        if not self.lockout:
+            try:
+                self.auth.load()
+            except Exception:
+                self.log.exception("initial token load failed")
+        while not self.stop.is_set():
+            # The whole body is guarded: an exception anywhere (tick, the
+            # scheduler, the wait) must never kill the worker silently.
+            try:
+                self.engine.tick()
+                self.engine.wake.wait(self.engine.next_wake_in())
+                self.engine.wake.clear()
+            except Exception:
+                self.log.exception("worker loop failed")
+                self.stop.wait(WORKER_ERROR_SLEEP)
+
+    def action_worker(self) -> None:
+        while not self.stop.is_set():
+            try:
+                job = self.actions.get(timeout=1.0)
+            except queue.Empty:
+                continue
+            rid, fn, data = job
+            try:
+                fn()
+                self.emitter.send(reply_ok(rid, data))
+            except RateLimited as e:
+                reset = time.strftime("%H:%M", time.localtime(e.until))
+                self.emitter.send(reply_err(rid, "rate_limited", f"GitHub API rate limit reached; resets at {reset}"))
+            except ApiError as e:
+                self.emitter.send(reply_err(rid, e.code, str(e)))
+            except Exception as e:
+                self.log.exception("action failed")
+                self.emitter.send(reply_err(rid, "internal", type(e).__name__))
+            self.snap.request()
+
+    # ------------------------------------------------------------ commands
+
+    def handle(self, rid, cmd: str, params) -> None:
+        try:
+            p = validate(cmd, params)
+        except CommandError as e:
+            self.emitter.send(reply_err(rid, e.code, e.message))
+            return
+        e = self.engine
+        try:
+            if cmd == "hello":
+                self.emitter.send(reply_ok(rid, {"protocol": PROTOCOL, "version": VERSION}))
+                self.snap.request(force=True)
+                return
+            if cmd in REMOTE and self.lockout:
+                raise CommandError("busy", LOCKOUT_MSG)
+            data: dict = {}
+            if cmd == "set_config":
+                e.cmd_set_config(p["config"])
+            elif cmd == "refresh":
+                data = e.cmd_refresh(p["force"])
+            elif cmd == "set_panel_open":
+                e.cmd_set_panel_open(p["open"])
+            elif cmd == "set_locked":
+                e.cmd_set_locked(p["locked"])
+            elif cmd == "snooze":
+                e.cmd_snooze(p["key"], p["minutes"])
+            elif cmd == "snooze_all":
+                data = e.cmd_snooze_all(p["minutes"])
+            elif cmd == "dismiss":
+                e.cmd_dismiss(p["key"])
+            elif cmd == "mark_activity_seen":
+                data = e.cmd_mark_activity_seen(p.get("at"))
+            elif cmd == "diagnostics":
+                data = e.diagnostics()
+            elif cmd == "mark_read":
+                tid = e.local_mark_read(p["key"])
+                if tid:
+                    self.actions.put((rid, lambda: e.remote_mark_read(tid), {}))
+                    return
+            elif cmd == "mute_thread":
+                tid = e.thread_id_of(p["key"])
+                if not tid:
+                    raise CommandError("bad_params", "'key' is not a notification thread")
+                e.local_mark_read(p["key"])
+                self.actions.put((rid, lambda: e.remote_mute(tid), {}))
+                return
+            elif cmd == "mark_all_read":
+                newest = e.local_mark_all_read()
+                if newest:
+                    self.actions.put((rid, lambda: e.remote_mark_all_read(newest), {}))
+                    return
+            elif cmd == "rerun_failed":
+                self.actions.put((rid, lambda: e.remote_rerun(p["repo"], p["runId"]), {}))
+                return
+            elif cmd == "approve_run":
+                self.actions.put((rid, lambda: e.remote_approve(p["repo"], p["runId"]), {}))
+                return
+            self.emitter.send(reply_ok(rid, data))
+        except CommandError as err:
+            self.emitter.send(reply_err(rid, err.code, err.message))
+        except Exception as err:
+            self.log.exception("command %s failed", cmd)
+            self.emitter.send(reply_err(rid, "internal", type(err).__name__))
+
+    def read_loop(self) -> None:
+        stdin = sys.stdin.buffer
+        while not self.stop.is_set():
+            raw = stdin.readline(MAX_LINE + 1)
+            if not raw:
+                return  # EOF: the shell went away
+            if len(raw) > MAX_LINE and not raw.endswith(b"\n"):
+                while True:  # discard the rest of an oversized line
+                    more = stdin.readline(MAX_LINE)
+                    if not more or more.endswith(b"\n"):
+                        break
+                self.log.warning("oversized input line ignored")
+                continue
+            line = raw.decode("utf-8", "replace")
+            parsed = parse_line(line)
+            if parsed is None:
+                if line.strip():
+                    print("pingarchy: malformed input line ignored", file=sys.stderr, flush=True)
+                continue
+            self.handle(*parsed)
+
+    def run(self) -> int:
+        def on_term(signum, frame):
+            raise SystemExit(0)
+
+        signal.signal(signal.SIGTERM, on_term)
+        signal.signal(signal.SIGINT, on_term)
+        self.log.info("pingarchy %s starting (schema %d, pid %d)", VERSION, SCHEMA_VERSION, os.getpid())
+        self.snap.start()
+        threading.Thread(target=self.action_worker, name="actions", daemon=True).start()
+        worker = threading.Thread(target=self.worker, name="worker", daemon=True)
+        worker.start()
+        if self.lockout:
+            threading.Thread(target=self.lock_watch, name="lock-watch", daemon=True).start()
+        try:
+            self.read_loop()
+        except SystemExit:
+            pass
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self.shutdown(worker)
+        return 0
+
+    def shutdown(self, worker) -> None:
+        self.stop.set()
+        self.engine.wake.set()
+        worker.join(timeout=2.0)
+        self.log.info("pingarchy stopping")
+        if not worker.is_alive():
+            self.store.close()
+        for h in self.log.handlers:
+            h.flush()
+
+
+def main() -> int:
+    return Daemon().run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

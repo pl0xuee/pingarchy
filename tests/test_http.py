@@ -1,0 +1,210 @@
+import io
+import unittest
+
+import support
+from backend import httpclient
+from backend.auth import Auth
+from backend.fake import FakeTransport
+from backend.httpclient import (
+    API,
+    ApiError,
+    AuthFailed,
+    Forbidden,
+    GitHubClient,
+    Offline,
+    RateLimited,
+    ServerError,
+    TransportError,
+)
+from backend.store import Store
+
+URL = API + "/user/followers?per_page=100"
+_STORES = []
+
+
+def tearDownModule():
+    for s in _STORES:
+        s.close()
+
+
+def make(routes, providers=None, store=None, clock=None):
+    if store is None:
+        store = Store(":memory:")
+        _STORES.append(store)
+    if store.schema_version() == 0:
+        store.migrate()
+    auth = Auth(providers=providers or [("env", support.token_provider)])
+    auth.load()
+    clock = clock or support.Clock()
+    t = FakeTransport(routes)
+    return GitHubClient(t, auth, store, clock=clock), t, auth, store, clock
+
+
+def route(responses, path="/user/followers", method="GET"):
+    return {"method": method, "path": path, "responses": responses}
+
+
+class ConditionalTests(unittest.TestCase):
+    def test_etag_304_returns_cached_body_and_persists(self):
+        body = [{"login": "alice"}]
+        routes = [route([support.ok(body, {"ETag": 'W/"abc"'})])]
+        c, t, _a, store, _ = make(routes)
+        r1 = c.get(URL)
+        self.assertEqual(r1.data, body)
+        self.assertFalse(r1.not_modified)
+        r2 = c.get(URL)
+        self.assertTrue(r2.not_modified)
+        self.assertEqual(r2.status, 304)
+        self.assertEqual(r2.data, body)
+        self.assertEqual(t.calls[1]["headers"].get("If-None-Match"), 'W/"abc"')
+        # a new client on the same store (daemon restart) still sends the validator
+        c2, t2, *_ = make(routes, store=store)
+        r3 = c2.get(URL)
+        self.assertTrue(r3.not_modified)
+        self.assertEqual(r3.data, body)
+        self.assertEqual(t2.calls[0]["headers"].get("If-None-Match"), 'W/"abc"')
+        self.assertIsNotNone(store.cache_get(URL))
+
+    def test_last_modified_sent_as_if_modified_since(self):
+        routes = [route([support.ok([], {"Last-Modified": "Mon, 30 Nov 2026 10:00:00 GMT"}),
+                         {"status": 304, "headers": {}}])]
+        c, t, *_ = make(routes)
+        c.get(URL)
+        r = c.get(URL)
+        self.assertTrue(r.not_modified)
+        self.assertEqual(t.calls[1]["headers"].get("If-Modified-Since"), "Mon, 30 Nov 2026 10:00:00 GMT")
+
+    def test_headers_and_scopes_and_poll_interval(self):
+        routes = [route([support.ok([], {"X-Poll-Interval": "120"})], path="/notifications")]
+        c, t, auth, *_ = make(routes)
+        c.get(API + "/notifications?all=false")
+        h = t.calls[0]["headers"]
+        self.assertEqual(h["User-Agent"], "pingarchy/0.1.0")
+        self.assertEqual(h["Accept"], "application/vnd.github+json")
+        self.assertEqual(h["X-GitHub-Api-Version"], "2022-11-28")
+        self.assertEqual(h["Authorization"], "Bearer " + support.TOKEN)
+        self.assertEqual(c.poll_interval, 120)
+        self.assertEqual(auth.scopes, ["gist", "read:org", "repo", "workflow"])
+        self.assertEqual(auth.state, "ok")
+        self.assertEqual(c.rate_public()["remaining"], 4900)
+
+
+class RateLimitTests(unittest.TestCase):
+    def test_retry_after_blocks_without_network(self):
+        routes = [route([{"status": 403, "headers": {"Retry-After": "120"}, "json": {"message": "secondary"}},
+                         support.ok([])])]
+        c, t, _a, _s, clock = make(routes)
+        with self.assertRaises(RateLimited) as cm:
+            c.get(URL)
+        self.assertAlmostEqual(cm.exception.until, clock() + 120)
+        with self.assertRaises(RateLimited):
+            c.get(URL)
+        self.assertEqual(len(t.calls), 1)  # the second attempt never hit the network
+        clock.advance(121)
+        self.assertEqual(c.get(URL).data, [])
+
+    def test_primary_limit_uses_reset(self):
+        reset = int(support.NOW) + 900
+        routes = [route([{"status": 403, "headers": {"X-RateLimit-Remaining": "0", "X-RateLimit-Limit": "5000",
+                                                      "X-RateLimit-Reset": str(reset)}, "json": {"message": "API rate limit exceeded"}}])]
+        c, *_ = make(routes)
+        with self.assertRaises(RateLimited) as cm:
+            c.get(URL)
+        self.assertEqual(cm.exception.until, reset)
+
+    def test_secondary_429_without_headers_waits_a_minute(self):
+        c, _t, _a, _s, clock = make([route([{"status": 429, "headers": {}, "json": {}}])])
+        with self.assertRaises(RateLimited) as cm:
+            c.get(URL)
+        self.assertAlmostEqual(cm.exception.until, clock() + 60)
+
+    def test_plain_403_is_forbidden(self):
+        c, *_ = make([route([{"status": 403, "headers": {}, "json": {"message": "Resource not accessible"}}])])
+        with self.assertRaises(Forbidden):
+            c.get(URL)
+
+    def test_low_budget(self):
+        c, *_ = make([route([support.ok([], {"X-RateLimit-Remaining": "500"})])])
+        c.get(URL)
+        self.assertTrue(c.low_budget())
+
+    def test_5xx(self):
+        c, *_ = make([route([{"status": 502, "headers": {}, "text": "bad gateway"}])])
+        with self.assertRaises(ServerError):
+            c.get(URL)
+
+
+class AuthTests(unittest.TestCase):
+    def test_401_rereads_token_once_then_succeeds(self):
+        tokens = iter(["ghp_firstTOKENaaaaaaaaaaaaaaaaaaaa", "ghp_secondTOKENbbbbbbbbbbbbbbbbbb"])
+        routes = [route([{"status": 401, "headers": {}, "json": {"message": "Bad credentials"}}, support.ok([])])]
+        c, t, auth, *_ = make(routes, providers=[("gh", lambda: next(tokens))])
+        self.assertEqual(c.get(URL).data, [])
+        self.assertEqual(auth.state, "ok")
+        self.assertEqual(t.calls[1]["headers"]["Authorization"], "Bearer ghp_secondTOKENbbbbbbbbbbbbbbbbbb")
+
+    def test_401_twice_signs_out(self):
+        routes = [route([{"status": 401, "headers": {}, "json": {"message": "Bad credentials"}}])]
+        c, t, auth, *_ = make(routes)
+        with self.assertRaises(AuthFailed):
+            c.get(URL)
+        self.assertEqual(len(t.calls), 2)
+        self.assertEqual(auth.state, "signed_out")
+        self.assertFalse(auth.has_token())
+        # the same rejected token is not picked up again
+        auth.load()
+        self.assertEqual(auth.state, "signed_out")
+
+    def test_no_token(self):
+        auth = Auth(providers=[("gh", lambda: None), ("env", lambda: None)])
+        auth.load()
+        self.assertEqual(auth.state, "no_token")
+
+
+class TransportTests(unittest.TestCase):
+    def test_offline(self):
+        c, *_ = make([route([{"error": "offline"}])])
+        with self.assertRaises(Offline):
+            c.get(URL)
+
+    def test_exception_text_never_contains_token(self):
+        class Leaky:
+            def request(self, *a, **k):
+                raise TransportError("other", "failure while sending Bearer " + support.TOKEN)
+
+        c, *_ = make([])
+        c.transport = Leaky()
+        with self.assertRaises(ApiError) as cm:
+            c.get(URL)
+        self.assertNotIn(support.TOKEN, str(cm.exception))
+
+    def test_only_api_urls(self):
+        self.assertTrue(httpclient.is_api_url("https://api.github.com/notifications"))
+        for bad in ("http://api.github.com/x", "https://api.github.com.evil.invalid/x", "https://evil.invalid/",
+                    "https://api.github.com:444/x", "https://user@api.github.com/x"):
+            self.assertFalse(httpclient.is_api_url(bad), bad)
+        c, t, *_ = make([])
+        with self.assertRaises(ApiError):
+            c.request("GET", "https://evil.invalid/steal")
+        self.assertEqual(t.calls, [])
+
+    def test_foreign_redirect_refused(self):
+        h = httpclient._RefuseForeignRedirects()
+        with self.assertRaises(TransportError) as cm:
+            h.redirect_request(None, None, 302, "Found", {}, "https://evil.invalid/x")
+        self.assertEqual(cm.exception.kind, "redirect")
+
+    def test_body_cap(self):
+        with self.assertRaises(TransportError) as cm:
+            httpclient._read_capped(io.BytesIO(b"x" * (httpclient.MAX_BODY + 1)))
+        self.assertEqual(cm.exception.kind, "too_large")
+        self.assertEqual(len(httpclient._read_capped(io.BytesIO(b"abc"))), 3)
+
+    def test_next_link_must_be_api(self):
+        self.assertEqual(httpclient.next_link({"link": '<https://api.github.com/x?page=2>; rel="next"'}),
+                         "https://api.github.com/x?page=2")
+        self.assertIsNone(httpclient.next_link({"link": '<https://evil.invalid/x?page=2>; rel="next"'}))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "id": "pl0xuee.pingarchy",
+  "name": "Pingarchy",
+  "version": "0.1.0",
+  "author": "pl0xuee",
+  "license": "MIT",
+  "homepage": "https://github.com/pl0xuee/pingarchy",
+  "description": "GitHub on your Omarchy bar: review requests, mentions, new issues, CI failures, approvals, security alerts, stars, and sponsors.",
+  "kinds": ["service", "bar-widget"],
+  "keepLoaded": true,
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Pingarchy",
+    "description": "One radar icon that lights up when something on GitHub needs you, with a panel to act on it.",
+    "category": "Developer",
+    "aliases": ["github", "notifications", "ci", "issues", "pull requests"],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "desktopNotifications": true,
+      "showBadgeCount": true,
+      "hideWhenIdle": false,
+      "quietHoursEnabled": false,
+      "quietHoursStart": "22:00",
+      "quietHoursEnd": "08:00",
+      "quietHoursAllowUrgent": false,
+      "pollIntervalSec": 60,
+      "ciRepoActivityDays": 30,
+      "ignoreBots": true,
+      "ignoreDrafts": false,
+      "starMode": "digest",
+      "starDigestHours": 24,
+      "showSponsorLink": true,
+      "levels": {},
+      "mutedRepos": [],
+      "mutedCiRepos": [],
+      "excludeOrgs": [],
+      "onlyOrgs": [],
+      "botLogins": []
+    },
+    "schema": [
+      { "key": "desktopNotifications", "type": "boolean", "label": "Desktop notifications", "defaultValue": true, "description": "Off keeps the badge and the panel up to date without pop-ups." },
+      { "key": "showBadgeCount", "type": "boolean", "label": "Show a count on the bar icon", "defaultValue": true },
+      { "key": "hideWhenIdle", "type": "boolean", "label": "Dim the icon when all clear", "defaultValue": false },
+      { "key": "quietHoursEnabled", "type": "boolean", "label": "Quiet hours", "defaultValue": false },
+      { "key": "quietHoursStart", "type": "string", "label": "Quiet hours start (HH:MM)", "defaultValue": "22:00" },
+      { "key": "quietHoursEnd", "type": "string", "label": "Quiet hours end (HH:MM)", "defaultValue": "08:00" },
+      { "key": "pollIntervalSec", "type": "integer", "label": "Inbox check interval (seconds)", "min": 60, "max": 3600, "step": 30, "defaultValue": 60, "description": "Background refresh of your GitHub inbox. GitHub's own minimum (usually 60 s) always applies." },
+      { "key": "ciRepoActivityDays", "type": "integer", "label": "Watch CI on repos pushed in the last N days", "min": 1, "max": 365, "defaultValue": 30 },
+      { "key": "ignoreBots", "type": "boolean", "label": "Ignore bots (Dependabot, Renovate, GitHub Actions)", "defaultValue": true },
+      { "key": "ignoreDrafts", "type": "boolean", "label": "Ignore draft pull requests", "defaultValue": false },
+      { "key": "starMode", "type": "enum", "label": "Star notifications", "options": ["each", "digest", "milestones", "off"], "defaultValue": "digest" },
+      { "key": "showSponsorLink", "type": "boolean", "label": "Show the Sponsor link in the panel", "defaultValue": true }
+    ]
+  }
+}

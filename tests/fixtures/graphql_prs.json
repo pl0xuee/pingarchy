@@ -1,0 +1,17 @@
+{
+  "data": {
+    "viewer": {"login": "pl0xuee", "avatarUrl": "https://avatars.githubusercontent.com/u/254787548?v=4"},
+    "mine": {"nodes": [
+      {"__typename": "PullRequest", "number": 5, "title": "Speed up sync", "url": "https://github.com/acme/widgets/pull/5",
+       "updatedAt": "2026-11-30T06:00:00Z", "isDraft": false, "reviewDecision": "CHANGES_REQUESTED", "mergeable": "MERGEABLE",
+       "author": {"__typename": "User", "login": "pl0xuee"}, "repository": {"nameWithOwner": "acme/widgets"},
+       "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"}}}]}}
+    ]},
+    "review": {"nodes": [
+      {"__typename": "PullRequest", "number": 42, "title": "Add worktree cleanup on exit", "url": "https://github.com/acme/widgets/pull/42",
+       "updatedAt": "2026-11-30T10:00:00Z", "isDraft": false,
+       "author": {"__typename": "User", "login": "mira-dev"}, "repository": {"nameWithOwner": "acme/widgets"}}
+    ]},
+    "assigned": {"nodes": []}
+  }
+}

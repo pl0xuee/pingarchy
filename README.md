@@ -32,8 +32,6 @@ No other packages. The backend uses only the Python standard library.
 omarchy plugin add https://github.com/pl0xuee/pingarchy.git --enable
 ```
 
-Or from a checkout: `scripts/install-dev.sh`, then `omarchy plugin enable pl0xuee.pingarchy`.
-
 ### Updating
 
 When a new release is out, an **Update** link appears in the panel footer and under Settings → About. It runs `omarchy plugin update pl0xuee.pingarchy` in a terminal and restarts the shell to load the new version. To update by hand, run the same command, then `omarchy restart shell`.
@@ -104,9 +102,9 @@ Anything set to **Notify** pops up as an Omarchy notification with **Open** and 
 ## Development
 
 ```sh
-scripts/verify.sh          # all tests and checks
-scripts/install-dev.sh     # copy the working tree into ~/.config/omarchy/plugins
-scripts/install-dev.sh --restart   # same, then restart the shell (QML edits need it)
+scripts/verify.sh               # all tests and checks
+scripts/dev-sync.sh             # copy the working tree into ~/.config/omarchy/plugins
+scripts/dev-sync.sh --restart   # same, then restart the shell (QML edits need it)
 ```
 
 The shell and backend talk over newline-delimited JSON; the contract is in [docs/PROTOCOL.md](docs/PROTOCOL.md).

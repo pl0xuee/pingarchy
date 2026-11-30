@@ -6,7 +6,7 @@
   "author": "pl0xuee",
   "license": "MIT",
   "homepage": "https://github.com/pl0xuee/pingarchy",
-  "description": "GitHub on your Omarchy bar: review requests, mentions, new issues, CI failures, approvals, security alerts, stars, and sponsors.",
+  "description": "GitHub notifications on your Omarchy bar: review requests, mentions, issues and pull requests, failing CI and GitHub Actions approvals, security alerts, stars and sponsors.",
   "kinds": ["service", "bar-widget"],
   "keepLoaded": true,
   "entryPoints": {

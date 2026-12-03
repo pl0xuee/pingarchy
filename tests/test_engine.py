@@ -551,7 +551,7 @@ class StatesAndCommands(EngineTestCase):
         self.first_sync()
         d = self.h.engine.diagnostics()
         self.assertNotIn(support.TOKEN, repr(d))
-        self.assertEqual(d["version"], "0.1.0")
+        self.assertEqual(d["version"], "0.1.1")
         self.assertIn("notifications", d["sources"])
 
 

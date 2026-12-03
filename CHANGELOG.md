@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1 (2026-12-02)
+
+- Works with the plugin rules in Omarchy 4.5 / 4.6+: Pingarchy no longer asks for Omarchy's lock service, which third-party plugins can't use. This clears the "Needs update" badge on the plugin marketplace.
+- Pauses GitHub checks while your screen is locked and refreshes as soon as you unlock. Pingarchy now reads the lock state from the bar; before, it never knew the screen was locked.
+
 ## 0.1.0 (2026-11-30)
 
 First release.

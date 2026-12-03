@@ -42,12 +42,15 @@ Panel {
         active: true
         shell: root.bar ? root.bar.shell : null
         settings: root.settings
+        barSessionLocked: root.sessionLocked
       }
     }
   }
 
   Binding { target: root.sharedService; property: "active"; value: true; when: root.sharedService !== null }
   Binding { target: root.sharedService; property: "settings"; value: root.settings; when: root.sharedService !== null }
+  Binding { target: root.sharedService; property: "barSessionLocked"; value: root.sessionLocked; when: root.sharedService !== null }
+  readonly property bool sessionLocked: !!(bar && bar.sessionLocked)
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
   function t(key, fallback) { return strings.t(key, fallback) }

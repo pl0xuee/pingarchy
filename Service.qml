@@ -16,6 +16,8 @@ Item {
   property var shell: null
   property var settings: ({})
   property bool active: false
+  // Fed by the bar widget from its PluginBarApi.sessionLocked.
+  property bool barSessionLocked: false
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
@@ -224,10 +226,10 @@ Item {
   Timer { id: configTimer; interval: 300; onTriggered: root._pushConfig() }
 
   // ------------------------------------------------------------ lock state
-  // Best effort: Omarchy currently keeps the lock service private from
-  // third-party plugins, so this is null today and "locked" stays false.
-  readonly property var lockService: shell && typeof shell.serviceFor === "function" ? shell.serviceFor("omarchy.lock") : null
-  readonly property bool locked: lockService !== null && lockService !== undefined && lockService.locked === true
+  // The lock service is off limits to third-party plugins. The bar widget's
+  // PluginBarApi carries sessionLocked and Panel.qml passes it in here;
+  // PluginShellApi.sessionLocked is only live for full-bar plugins.
+  readonly property bool locked: barSessionLocked || !!(shell && shell.sessionLocked === true)
   onLockedChanged: if (backendReady) request("set_locked", { locked: locked })
 
   property bool _panelOpen: false

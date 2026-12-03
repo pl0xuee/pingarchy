@@ -495,6 +495,21 @@ class StatesAndCommands(EngineTestCase):
         self.h.engine.tick()
         self.assertGreater(len(self.h.transport.calls), n)
 
+    def test_lock_state_before_config_blocks_first_poll(self):
+        # Service.qml sends set_locked before set_config; a session that is
+        # already locked at startup must not poll GitHub at all.
+        h = self.h
+        h.engine = engine_mod.Engine(h.store, h.client, h.auth, clock=h.clock, localtime=h.localtime,
+                                     on_notify=h.notifies.append, mono=h.mono)
+        n = len(h.transport.calls)
+        h.engine.cmd_set_locked(True)
+        h.engine.cmd_set_config(h.config)
+        h.engine.tick()
+        self.assertEqual(len(h.transport.calls), n)
+        h.engine.cmd_set_locked(False)
+        h.engine.tick()
+        self.assertGreater(len(h.transport.calls), n)
+
     def test_dismiss_and_reappear_on_update(self):
         self.first_sync()
         self.h.engine.cmd_dismiss("notif:9000000002")
@@ -551,7 +566,7 @@ class StatesAndCommands(EngineTestCase):
         self.first_sync()
         d = self.h.engine.diagnostics()
         self.assertNotIn(support.TOKEN, repr(d))
-        self.assertEqual(d["version"], "0.1.1")
+        self.assertEqual(d["version"], "0.1.2")
         self.assertIn("notifications", d["sources"])
 
 

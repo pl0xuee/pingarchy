@@ -22,7 +22,6 @@ Item {
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
   // ------------------------------------------------------------ backend
-  readonly property string updaterPath: decodeURIComponent(String(Qt.resolvedUrl("tools/update.sh")).replace(/^file:\/\//, ""))
   readonly property string backendPath: decodeURIComponent(String(Qt.resolvedUrl("backend/daemon.py")).replace(/^file:\/\//, ""))
   property bool backendRunning: false
   property bool backendReady: false
@@ -204,10 +203,12 @@ Item {
         return
       }
       backendReady = true
+      // The backend handles requests in order and starts polling on
+      // set_config, so send the lock state first.
+      request("set_locked", { locked: locked })
+      if (_panelOpen) request("set_panel_open", { open: true })
       _lastConfigJson = ""
       _pushConfig()
-      if (_panelOpen) request("set_panel_open", { open: true })
-      if (locked) request("set_locked", { locked: true })
     }, 10000)
   }
 
@@ -226,9 +227,10 @@ Item {
   Timer { id: configTimer; interval: 300; onTriggered: root._pushConfig() }
 
   // ------------------------------------------------------------ lock state
-  // The lock service is off limits to third-party plugins. The bar widget's
-  // PluginBarApi carries sessionLocked and Panel.qml passes it in here;
-  // PluginShellApi.sessionLocked is only live for full-bar plugins.
+  // The lock service is off limits to third-party plugins. Omarchy 4.6+
+  // exposes sessionLocked on PluginBarApi (Panel.qml passes it in here) and
+  // on PluginShellApi for full-bar plugins. Omarchy 4.5.0 has no lock signal
+  // for plugins, so there this stays false and polling simply continues.
   readonly property bool locked: barSessionLocked || !!(shell && shell.sessionLocked === true)
   onLockedChanged: if (backendReady) request("set_locked", { locked: locked })
 
@@ -364,12 +366,10 @@ Item {
 
   function diagnostics(callback) { request("diagnostics", {}, callback, 15000) }
 
-  // Runs tools/update.sh in a terminal: `omarchy plugin update`, then a
-  // shell restart so the new QML loads. The path is ours, never user data;
-  // a quote in it would break the shell string, so refuse that.
+  // Opens the release page. Pingarchy does not update itself: the page has
+  // the notes, and `omarchy plugin update` shows the diff and asks first.
   function runUpdate() {
-    if (updaterPath.indexOf("'") !== -1) { openUrl(Model.REPO_URL + "/releases"); return }
-    Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", "bash '" + updaterPath + "'"])
+    openUrl(update && update.url ? update.url : Model.REPO_URL + "/releases")
   }
 
   // Opens a terminal for `gh auth login` (interactive, needs a browser).

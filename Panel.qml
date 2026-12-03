@@ -47,10 +47,13 @@ Panel {
     }
   }
 
-  Binding { target: root.sharedService; property: "active"; value: true; when: root.sharedService !== null }
-  Binding { target: root.sharedService; property: "settings"; value: root.settings; when: root.sharedService !== null }
+  // PluginBarApi.sessionLocked exists from Omarchy 4.6; on 4.5.0 it is
+  // undefined and reads as unlocked. Bound before "active" so the service
+  // knows the lock state before its backend starts.
+  readonly property bool sessionLocked: !!(bar && bar.sessionLocked === true)
   Binding { target: root.sharedService; property: "barSessionLocked"; value: root.sessionLocked; when: root.sharedService !== null }
-  readonly property bool sessionLocked: !!(bar && bar.sessionLocked)
+  Binding { target: root.sharedService; property: "settings"; value: root.settings; when: root.sharedService !== null }
+  Binding { target: root.sharedService; property: "active"; value: true; when: root.sharedService !== null }
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
   function t(key, fallback) { return strings.t(key, fallback) }
@@ -627,7 +630,7 @@ Panel {
             }
             PanelToolTip {
               visible: updateMouse.containsMouse
-              text: root.t("footer.updateTip", "Update and restart the shell")
+              text: root.t("footer.updateTip", "Open the release notes")
             }
           }
 

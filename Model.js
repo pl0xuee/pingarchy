@@ -4,7 +4,7 @@
 // imports, so tests/test_model.mjs can exercise them under node.
 
 var PLUGIN_ID = "pl0xuee.pingarchy"
-var VERSION = "0.1.1"     // keep in sync with manifest.json and backend/version.py
+var VERSION = "0.1.2"     // keep in sync with manifest.json and backend/version.py
 var REPO_URL = "https://github.com/pl0xuee/pingarchy"
 var SPONSOR_URL = "https://github.com/sponsors/pl0xuee"
 var NOTIFICATIONS_URL = "https://github.com/notifications"

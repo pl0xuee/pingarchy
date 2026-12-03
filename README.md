@@ -34,7 +34,14 @@ omarchy plugin add https://github.com/pl0xuee/pingarchy.git --enable
 
 ### Updating
 
-When a new release is out, an **Update** link appears in the panel footer and under Settings → About. It runs `omarchy plugin update pl0xuee.pingarchy` in a terminal and restarts the shell to load the new version. To update by hand, run the same command, then `omarchy restart shell`.
+When a new release is out, an **Update** link appears in the panel footer and under Settings → About. It opens the release notes. To update, run this, review the diff it shows, and confirm:
+
+```
+omarchy plugin update pl0xuee.pingarchy
+omarchy restart shell
+```
+
+The shell restart loads the new code (Qt caches compiled QML, so a plugin rescan is not enough). `omarchy plugin update` installs the repository's current `main`, which can be newer than the release you read about.
 
 ## Remove
 

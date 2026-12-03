@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2 (2026-12-03)
+
+- The **Update** link now opens the release notes instead of updating in a terminal. Pingarchy no longer runs `omarchy plugin update --yes`, which skipped the diff and confirmation. To update, run `omarchy plugin update pl0xuee.pingarchy`, review the diff, confirm, then `omarchy restart shell`.
+- A screen that is already locked when the shell starts no longer gets one GitHub check in first: the lock state now reaches the backend before polling starts.
+- Lock awareness needs Omarchy 4.6 or newer. Omarchy 4.5.0 gives plugins no lock signal, so there Pingarchy keeps checking GitHub while the screen is locked, as 0.1.0 did.
+
 ## 0.1.1 (2026-12-02)
 
 - Works with the plugin rules in Omarchy 4.5 / 4.6+: Pingarchy no longer asks for Omarchy's lock service, which third-party plugins can't use. This clears the "Needs update" badge on the plugin marketplace.

@@ -121,7 +121,7 @@ Item {
     r.push({ type: "action", key: "version", chevron: true,
              title: upd ? Model.fmt(t("settings.updateTo", "Update to %1"), upd.version)
                         : Model.fmt(t("settings.version", "Pingarchy %1"), svc ? svc.version : ""),
-             subtitle: upd ? Model.fmt(t("settings.updateHelp", "You have %1 · Enter to update and restart the shell"), svc.version)
+             subtitle: upd ? Model.fmt(t("settings.updateHelp", "You have %1 · Enter to open the release notes"), svc.version)
                            : t("settings.upToDate", "Up to date · Enter for release notes") })
     if (svc && svc.hasData)
       r.push({ type: "action", key: "account",

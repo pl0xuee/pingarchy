@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.14 (2026-12-04)
+
+- An action that fails after you switch GitHub accounts no longer puts anything back into the new account. Actions hide their items right away and restore them (snoozes included) if they fail or run out of time. That restore now only happens for the account the action was made for. After a switch to another account it is dropped, so the previous account's notifications and snooze times never show up in the new account's state. A new token for the same account still restores normally.
+
 ## 0.1.13 (2026-12-04)
 
 - A GitHub action is never sent with a token for another account. Right before the first byte goes out, once the connection is set up, Pingarchy checks again that the token it is about to send is still the current one and still belongs to the account the action was made for. If `gh` switched accounts, or a different account was verified while the connection was being made, the action is cancelled unsent (account changed) instead of going out with the old token.

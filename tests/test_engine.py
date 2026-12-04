@@ -574,7 +574,7 @@ class StatesAndCommands(EngineTestCase):
         self.first_sync()
         d = self.h.engine.diagnostics()
         self.assertNotIn(support.TOKEN, repr(d))
-        self.assertEqual(d["version"], "0.1.13")
+        self.assertEqual(d["version"], "0.1.14")
         self.assertIn("notifications", d["sources"])
 
 
@@ -776,6 +776,53 @@ class QueuedActions(EngineTestCase):
         # the new account, named correctly, works (nothing to mark: empty is fine)
         actions, sent = self.queue("mark_all_read", self.ALL, account="Someone-Else")
         self.assertTrue(sent or not actions.empty())
+
+    def hidden_rows(self):
+        return {r[0]: r[1] for r in self.h.store._all("SELECT key, until FROM hidden")}
+
+    def snoozed_then_queued(self, cmd, params):
+        """A snoozed thread (a row worth restoring), then a write that hides it."""
+        self.first_sync()
+        self.h.engine.cmd_snooze("notif:9000000001", 60)
+        self.h.engine.cmd_snooze("notif:9000000002", 60)
+        self.snoozed = self.hidden_rows()
+        actions, _ = self.queue(cmd, params)
+        return actions.get_nowait()
+
+    def test_a_failed_old_action_restores_nothing_into_the_new_account(self):
+        for cmd, params in self.CMDS[:3]:
+            with self.subTest(cmd):
+                self.tearDown()
+                self.setUp()
+                job = self.snoozed_then_queued(cmd, params)
+                AccountSwitch.switch_token(self, "someone-else")
+                self.h.sync()  # verified: the old account's data is gone
+                self.assertEqual(self.hidden(), [])
+                with self.assertRaises(httpclient.AccountChanged):
+                    job.fn()  # bound to the old account: refused, then rolled back
+                self.assertEqual(self.hidden(), [], "no old thread keys or snooze times")
+
+    def test_an_old_action_expiring_after_a_switch_restores_nothing(self):
+        for cmd, params in self.CMDS[:3]:
+            with self.subTest(cmd):
+                self.tearDown()
+                self.setUp()
+                job = self.snoozed_then_queued(cmd, params)
+                AccountSwitch.switch_token(self, "someone-else")
+                self.h.sync()
+                self.h.engine.cmd_dismiss("notif:9000000001")  # the new account's own row
+                job.undo()  # what the reaper does when the window ends
+                self.assertEqual(self.hidden_rows(), {"notif:9000000001": 0}, "left as the new account has it")
+
+    def test_a_new_token_for_the_same_account_still_rolls_back(self):
+        job = self.snoozed_then_queued("mark_read", {"key": "notif:9000000001", "seen": self.SEEN})
+        snoozed = self.snoozed["notif:9000000001"]
+        self.assertGreater(snoozed, 0)
+        self.assertEqual(self.h.store.hidden_all()["notif:9000000001"]["until"], 0, "hidden by the action")
+        AccountSwitch.switch_token(self, self.ME)
+        self.h.sync()
+        job.undo()
+        self.assertEqual(self.hidden_rows()["notif:9000000001"], snoozed, "still snoozed, as before")
 
     def test_login_case_does_not_matter(self):
         self.first_sync()

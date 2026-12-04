@@ -67,6 +67,17 @@ class Expired(ApiError):
 
 EXPIRED_MSG = "That took too long to send, so nothing was changed"
 
+
+class HiddenBefore(dict):
+    """Hidden rows saved before a write hid them (Engine.hidden_before),
+    to put back if the write fails. Remembers which account's data they
+    are (Engine.account_epoch), so they are never put back into another
+    account's store."""
+
+    def __init__(self, rows: dict, epoch: int):
+        super().__init__(rows)
+        self.epoch = epoch
+
 SOURCE_ORDER = ("prs", "repos", "notifications", "ci", "followers", "sponsors", "release")
 BASE_INTERVAL = {"prs": 180, "repos": 600, "ci": 180, "sponsors": 900, "followers": 1800, "release": 6 * 3600}
 # Newest published Pingarchy release, for the in-panel update prompt.
@@ -202,6 +213,9 @@ class Engine:
         # fingerprint of the token whose GitHub account the stored data
         # belongs to; write actions are bound to it (see verified_account)
         self.verified_fp = str(store.kv_get("token_fp", "") or "")
+        # bumped (under the lock) each time an account change empties the
+        # store: local state saved before then is the previous account's
+        self.account_epoch = 0
         self._load_state()
 
     def _load_state(self) -> None:
@@ -595,6 +609,7 @@ class Engine:
     def _reset_account(self) -> None:
         self.log.info("GitHub account changed; cleared the previous account's data")
         with self.lock:
+            self.account_epoch += 1
             self.store.reset_account()
             self.src = {name: SourceState() for name in SOURCE_ORDER}
             self._load_state()
@@ -1538,18 +1553,30 @@ class Engine:
         self.on_change()
         return self.thread_id_of(key)
 
-    def hidden_before(self, keys) -> dict:
-        """The hidden rows of `keys` now, to undo a hide (local_unhide)."""
-        rows = self.store.hidden_all()
-        return {k: rows[k] for k in keys if k in rows}
+    def hidden_before(self, keys) -> HiddenBefore:
+        """The hidden rows of `keys` now, to undo a hide (local_unhide).
+        Called under the lock, with the account checked."""
+        with self.lock:
+            rows = self.store.hidden_all()
+            return HiddenBefore({k: rows[k] for k in keys if k in rows}, self.account_epoch)
 
-    def local_unhide(self, keys, before: dict) -> None:
+    def local_unhide(self, keys, before: HiddenBefore) -> None:
         """Undo a local hide for threads a failed GitHub call left unread,
-        back to how they were (a snoozed thread stays snoozed)."""
+        back to how they were (a snoozed thread stays snoozed). Only into
+        the account `before` was saved from: once an account change has
+        emptied the store (account_epoch moved on), the rollback is dropped,
+        so an old action failing late never writes the previous account's
+        thread keys or snooze times into the new account's state. Checked
+        and applied under the lock the account change resets under."""
         keys = list(keys)
-        if keys:
+        if not keys:
+            return
+        with self.lock:
+            if getattr(before, "epoch", None) != self.account_epoch:
+                self.log.info("rollback dropped: the GitHub account changed since the action")
+                return
             self.store.restore_hidden(keys, before)
-            self.on_change()
+        self.on_change()
 
     # Write actions. Each is bound to the account verified when it was
     # requested (verified_account); the client refuses to send it with any

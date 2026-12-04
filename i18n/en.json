@@ -63,6 +63,7 @@
   "error.badLink": "That link is not a GitHub page",
   "error.generic": "Something went wrong",
   "error.accountChanged": "That was for a different GitHub account. Nothing was changed.",
+  "error.changed": "That has new activity since you saw it, so nothing was changed",
   "error.signInFirst": "Sign in to GitHub first. Nothing was changed.",
   "error.timeout": "The backend did not answer in time",
   "footer.api": "API %1/%2",
@@ -261,7 +262,6 @@
   "notify.kind.star": "New star",
   "notify.kind.system": "Pingarchy",
   "notify.kind.workflow_approval": "Run awaiting approval",
-  "notify.markAllRead": "Mark all read",
   "notify.markRead": "Mark read",
   "notify.open": "Open",
   "notify.openPanel": "Open panel",
@@ -356,6 +356,10 @@
   "tabs.repos": "Repos",
   "tabs.settings": "Settings",
   "toast.allRead": "All caught up",
+  "toast.someChanged": {
+    "one": "%1 had new activity and stayed unread",
+    "other": "%1 had new activity and stayed unread"
+  },
   "toast.approved": "Workflow run approved",
   "toast.markedRead": "Marked as read",
   "toast.muted": "Muted %1",

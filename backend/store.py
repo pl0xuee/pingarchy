@@ -250,6 +250,16 @@ class Store:
                 [(k, u, ua, now_ms) for k, u, ua in rows],
             )
 
+    def restore_hidden(self, keys, before: dict) -> None:
+        """Put `keys` back as they were in `before` (from hidden_all): a
+        snooze stays a snooze, a key that was not hidden is shown again."""
+        with self.lock:
+            self.conn.executemany("DELETE FROM hidden WHERE key=?", [(k,) for k in keys])
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO hidden(key, until, updated_at, hidden_at) VALUES(?,?,?,?)",
+                [(k, b["until"], b["updated_at"], b["hidden_at"]) for k in keys if (b := before.get(k))],
+            )
+
     def unhide(self, keys) -> None:
         with self.lock:
             self.conn.executemany("DELETE FROM hidden WHERE key=?", [(k,) for k in keys])

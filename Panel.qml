@@ -82,7 +82,8 @@ Panel {
   readonly property var activitySections: Model.groupItems(svc ? svc.activity : [], ["activity"])
   readonly property var ciGlance: Model.ciGlance(svc ? svc.repos : [],
                                                 settings && Array.isArray(settings.mutedCiRepos) ? settings.mutedCiRepos : [])
-  readonly property int inboxUnread: svc ? svc.inbox.filter(function(i) { return i.unread }).length : 0
+  // unread GitHub notification threads: what Mark all read would mark
+  readonly property int inboxUnread: svc ? svc.inbox.filter(function(i) { return i.unread && i.threadId > 0 }).length : 0
 
   readonly property var tabs: [
     { key: "inbox", label: t("tabs.inbox", "Inbox"), count: svc ? svc.counts.needsYou : 0 },
@@ -167,11 +168,16 @@ Panel {
     })
   }
 
+  // Confirms, and then marks, exactly the unread threads on screen now:
+  // the count asked about is the list sent. Nothing hidden by a filter, and
+  // nothing arriving or changing while the dialog is open, is marked.
   function markAllRead() {
-    if (!svc || inboxUnread === 0) return
+    if (!svc) return
+    var threads = svc.unreadThreads()
+    if (threads.length === 0) return
     var account = svc.accountLogin  // the inbox on screen now; checked again on confirm
-    openConfirm(Model.fmt(strings.tn("confirm.markAll", inboxUnread, "Mark %1 notifications as read on GitHub?"), inboxUnread),
-                t("confirm.markAllAction", "Mark all read"), function() { root.svc.markAllRead(account) })
+    openConfirm(Model.fmt(strings.tn("confirm.markAll", threads.length, "Mark %1 notifications as read on GitHub?"), threads.length),
+                t("confirm.markAllAction", "Mark all read"), function() { root.svc.markAllRead(account, threads) })
   }
 
   // ------------------------------------------------------- key routing
@@ -216,7 +222,7 @@ Panel {
     if (text >= "1" && text <= "5") { setTab(Number(text) - 1); focusArea = "body"; return }
     switch (text) {
     case "r": if (svc) svc.refresh(true); return
-    case "A": markAllRead(); return
+    case "A": if (tabs[tabIndex] && tabs[tabIndex].key === "inbox") markAllRead(); return
     case "z": if (svc) svc.snoozeAll(svc.snoozed ? 0 : 60); return
     case "Z": if (svc) svc.snoozeAll(svc.snoozed ? 0 : 480); return
     case "g": if (svc) svc.openUrl(Model.NOTIFICATIONS_URL); return

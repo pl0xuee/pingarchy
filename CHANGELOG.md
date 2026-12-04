@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.7 (2026-12-04)
+
+- **Mark all read** in the panel marks exactly the notifications its confirmation counted, one thread at a time. It no longer sends GitHub's account-wide "mark everything before this time read", which also marked notifications Pingarchy filters out or hides, and ones that arrived while the dialog was open. It also no longer hides CI items. A notification Pingarchy has seen change after you confirmed stays unread, and a toast says how many. Pressing `A` only works on the Inbox tab.
+- **Mark read** and **Mute** act on a thread as you saw it. If Pingarchy has fetched new activity on it since, nothing is changed. A desktop notification's buttons remember the version the card shows, so an old card can't mark newer activity it knows about read. (GitHub has no conditional "mark read", so activity not fetched yet, normally under a minute old, can't be detected.)
+- The backend only marks or mutes threads the inbox actually shows. A thread filtered out (muted repo, bots, org filter) is refused, whatever the shell asks.
+- Summary notifications only offer **Open panel**. A summary shows a few examples of more events, so a button on it could not say what it would mark. Mark all read buttons on summaries from earlier versions now open the panel.
+- If marking fails, the notifications that were not marked come back as they were (a snoozed one stays snoozed) instead of staying hidden.
+
 ## 0.1.6 (2026-12-04)
 
 - The tokenless **Mark all read** button on summary notifications sent by Pingarchy 0.1.0–0.1.3 no longer marks anything. It names no account, so after an update or an account switch a card still on screen could have marked another account's notifications read. It now just opens the panel, where Mark all read asks first.

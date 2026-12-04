@@ -80,6 +80,23 @@ def _key(p: dict) -> str:
     return v
 
 
+# mark_all_read names each thread it marks, with the updatedAt the user saw.
+MARK_ALL_MAX = 200  # the most threads one inbox fetch can hold (4 pages of 50)
+THREAD_KEY_RE = re.compile(r"^notif:[1-9][0-9]{0,15}\Z")
+
+
+def _thread_items(p: dict) -> list:
+    v = p.get("items")
+    if not isinstance(v, list) or not 1 <= len(v) <= MARK_ALL_MAX:
+        raise bad(f"'items' must be a list of 1-{MARK_ALL_MAX} threads")
+    out = []
+    for it in v:
+        if not isinstance(it, dict) or not isinstance(it.get("key"), str) or not THREAD_KEY_RE.match(it["key"]):
+            raise bad("each item must be {\"key\": \"notif:<id>\", \"seen\": int}")
+        out.append({"key": it["key"], "seen": _int(it, "seen", 0, MAX_ID)})
+    return out
+
+
 # A GitHub login: 1-39 letters, digits, hyphens and underscores (Enterprise
 # Managed Users are named like jdoe_acme), not starting with a hyphen. Only
 # its comparison with the verified login matters (Engine.account_matches).
@@ -165,11 +182,11 @@ def validate(cmd: str, params) -> dict:
     if cmd == "set_locked":
         return {"locked": _bool(p, "locked")}
     if cmd in ("mark_read", "mute_thread"):
-        return {"key": _key(p), "account": _account(p)}
+        return {"key": _key(p), "seen": _int(p, "seen", 0, MAX_ID), "account": _account(p)}
     if cmd == "dismiss":
         return {"key": _key(p), "account": _account(p)}
     if cmd == "mark_all_read":
-        return {"account": _account(p)}
+        return {"items": _thread_items(p), "account": _account(p)}
     if cmd == "snooze":
         return {"key": _key(p), "minutes": _int(p, "minutes", 1, 10080), "account": _account(p)}
     if cmd == "snooze_all":

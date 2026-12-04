@@ -26,9 +26,9 @@ Unknown commands reply `ok:false, code:"unknown_command"`. Malformed params repl
 | `refresh` | `{"force": bool}` | sync now. `force:false` (panel opened) re-polls only notifications and PRs, each only if its last run is ≥ 30 s old (notifications: also ≥ `X-Poll-Interval`). `force:true` (refresh button) re-polls every source. Neither ever skips `Retry-After`/rate-limit blocks or an active error backoff. |
 | `set_panel_open` | `{"open": bool}` | while open: faster cadence for sources D/E and CI. |
 | `set_locked` | `{"locked": bool}` | while locked: no polling. Unlock triggers an immediate sync. |
-| `mark_read` | `{"key": str, "account": str}` | item key of an inbox item. If it maps to a notification thread, `PATCH /notifications/threads/{id}`; always hides it locally until it changes again. |
-| `mark_all_read` | `{"account": str}` | `PUT /notifications` with `last_read_at` = newest seen, plus local hide of every inbox and CI item. |
-| `mute_thread` | `{"key": str, "account": str}` | `PUT /notifications/threads/{id}/subscription {"ignored": true}`, then mark read. |
+| `mark_read` | `{"key": str, "seen": int, "account": str}` | item key of an inbox item. If it maps to a notification thread, `PATCH /notifications/threads/{id}`, and hide it locally until it changes again; a non-thread item is only hidden locally. `seen` is the item's `updatedAt` as the user saw it: a thread that has changed since, as far as Pingarchy has fetched, replies `code:"changed"` and nothing changes. A thread the inbox does not show (filtered out: muted repo, bot, org filter...) replies `code:"not_found"`. |
+| `mark_all_read` | `{"items": [{"key": "notif:<id>", "seen": int}], "account": str}` | mark exactly these threads read (1–200: the unread threads the confirmation counted), one `PATCH /notifications/threads/{id}` each. A thread the inbox does not show, or that has changed since `seen`, is skipped and stays unread; a key listed twice counts once. Reply `{"marked": int, "skipped": int, "skippedKeys": [str]}`, once every call is done (the shell waits up to 15 minutes). There is no account-wide `PUT /notifications`, so nothing filtered out, hidden, or newer than the confirmation is marked. |
+| `mute_thread` | `{"key": str, "seen": int, "account": str}` | `PUT /notifications/threads/{id}/subscription {"ignored": true}`, then mark read. `seen` as for `mark_read`. |
 | `snooze` | `{"key": str, "minutes": int, "account": str}` | hide item until then (1–10080). It comes back when snooze ends or the item changes. |
 | `snooze_all` | `{"minutes": int}` | no desktop notifications until then (0 = cancel). Badge still updates. |
 | `dismiss` | `{"key": str, "account": str}` | hide a non-thread item (CI run, activity entry) locally. |
@@ -181,7 +181,9 @@ Rules the backend applies before emitting:
 
 The shell sends the notification back with the `notify` request, and a new summary replaces the previous one (`replacesId`), so summaries never stack. The card's buttons carry a random token that maps, in the shell's memory, to the item and to `account`. Their actions send that login as `account`, so they only ever act for the account the notification was about (see "Backend notes"). An account switch drops the old tokens and any notification still queued for the old account.
 
-The shell's IPC methods behind those buttons (`omarchy-shell pl0xuee.pingarchy openItem|markRead|markSummaryRead <token>`) change something only for a token the shell issued for the signed-in account. Anything else can at most open a page: a token from before a restart or for another account, a raw item key (cards sent by 0.1.0–0.1.2), or the argument-less `markAllRead` on summary cards sent by 0.1.0–0.1.3, which now only opens the panel, where Mark all read asks first.
+A single card's token also keeps the item's `updatedAt` as the card shows it, sent as `seen`, so Open or Mark read on an old card never marks newer activity read. A summary lists only a few examples of what it rolls up, so it has no button that marks anything, just **Open panel**: Mark all read is in the panel, which counts exactly the threads it will mark and asks first.
+
+The shell's IPC methods behind those buttons (`omarchy-shell pl0xuee.pingarchy openItem|markRead <token>`) change something only for a token the shell issued for the signed-in account. Anything else can at most open a page: a token from before a restart or for another account, or a raw item key (cards sent by 0.1.0–0.1.2). The Mark all read buttons on summary cards sent by earlier versions (`markAllRead`, 0.1.0–0.1.3, and `markSummaryRead <token>`, 0.1.4–0.1.6) only open the panel.
 
 ### `log`
 
@@ -234,7 +236,7 @@ Decisions the backend made where the spec above left room. None of them change a
 
 **Commands**
 - `mark_activity_seen` was added (see table). It also tolerates an optional `at` (ms, clamped to now). `activitySeenAt` starts at the backend's first-run time, so history from before install is never "new".
-- Remote commands (`mark_read`, `mark_all_read`, `mute_thread`) hide the item locally at once (a snapshot follows right away) and reply once the GitHub call finishes. A failed call replies `ok:false` but the local hide stays.
+- Remote commands (`mark_read`, `mark_all_read`, `mute_thread`) hide the item locally at once (a snapshot follows right away) and reply once the GitHub call finishes. A failed call replies `ok:false` and puts the threads it did not mark back as they were (still unread on GitHub; a snoozed thread stays snoozed). `seen` is checked against the last fetched copy of the thread. GitHub's thread API has no conditional write, so activity Pingarchy has not fetched yet is not detected: normally that is at most one poll interval, but longer while the notifications source is offline, rate-limited or backing off after errors.
 - `mute_thread` on a key that is not a notification thread replies `bad_params`.
 - `refresh` replies `{"queued": true}`. While the client is blocked by `Retry-After`/rate-limit reset it replies `ok:false, code:"rate_limited"`.
 - In a locked-out second instance (see below), remote commands reply `code:"busy"`. Local commands still answer.

@@ -538,14 +538,6 @@ class StatesAndCommands(EngineTestCase):
         self.h.engine.cmd_snooze_all(0)
         self.assertEqual(self.h.snapshot()["quiet"]["snoozedUntil"], 0)
 
-    def test_mark_all_read_hides_and_returns_newest(self):
-        self.first_sync()
-        newest = self.h.engine.local_mark_all_read()
-        self.assertEqual(newest, "2026-11-30T10:00:00Z")
-        snap = self.h.snapshot()
-        self.assertEqual(snap["inbox"], [])
-        self.assertEqual(snap["counts"]["needsYou"], 0)
-
     def test_thread_id_of(self):
         self.assertEqual(self.h.engine.thread_id_of("notif:123"), 123)
         self.assertEqual(self.h.engine.thread_id_of("run:123"), 0)
@@ -567,7 +559,7 @@ class StatesAndCommands(EngineTestCase):
         self.first_sync()
         d = self.h.engine.diagnostics()
         self.assertNotIn(support.TOKEN, repr(d))
-        self.assertEqual(d["version"], "0.1.6")
+        self.assertEqual(d["version"], "0.1.7")
         self.assertIn("notifications", d["sources"])
 
 
@@ -640,7 +632,7 @@ class AccountSwitch(EngineTestCase):
         self.h.auth.load()
         self.assertEqual(e.verified_account(), "", "new token not verified yet")
         n = len(self.h.transport.calls)
-        for action in (lambda: e.remote_mark_all_read("2026-01-01T00:00:00Z", account),
+        for action in (lambda: e.remote_mark_threads([9000000001], account, {}),
                        lambda: e.remote_mark_read(9000000001, account),
                        lambda: e.remote_mute(9000000001, account),
                        lambda: e.remote_rerun("pl0xuee/kvistcode", 7000000002, account),
@@ -730,14 +722,16 @@ class QueuedActions(EngineTestCase):
         self.h.auth.providers = [("env", lambda: AccountSwitch.OTHER)]
         self.h.auth.load()
 
-    CMDS = (("mark_all_read", {}), ("mark_read", {"key": "notif:9000000001"}),
-            ("mute_thread", {"key": "notif:9000000001"}),
+    SEEN = 2**52  # "as shown": not older than anything in the fixtures
+    ALL = {"items": [{"key": "notif:9000000001", "seen": SEEN}, {"key": "notif:9000000002", "seen": SEEN}]}
+    CMDS = (("mark_all_read", ALL), ("mark_read", {"key": "notif:9000000001", "seen": SEEN}),
+            ("mute_thread", {"key": "notif:9000000001", "seen": SEEN}),
             ("rerun_failed", {"repo": "pl0xuee/kvistcode", "runId": 7000000002}),
             ("approve_run", {"repo": "pl0xuee/kvistcode", "runId": 7000000002}))
 
     def test_account_is_required(self):
         self.first_sync()
-        for cmd, params in self.CMDS + (("mark_read", {"key": "run:123"}),):
+        for cmd, params in self.CMDS + (("mark_read", {"key": "run:123", "seen": 0}),):
             self.refused(cmd, params, account=None, code="bad_params")
 
     def test_other_account_is_refused_before_any_change(self):
@@ -763,33 +757,33 @@ class QueuedActions(EngineTestCase):
             self.refused(cmd, params, account=self.ME)
         self.assertEqual(self.h.transport.calls[n:], [])
         # the new account, named correctly, works (nothing to mark: empty is fine)
-        actions, sent = self.queue("mark_all_read", {}, account="Someone-Else")
+        actions, sent = self.queue("mark_all_read", self.ALL, account="Someone-Else")
         self.assertTrue(sent or not actions.empty())
 
     def test_login_case_does_not_matter(self):
         self.first_sync()
-        actions, _ = self.queue("mark_all_read", {}, account="PL0XUEE")
+        actions, _ = self.queue("mark_all_read", self.ALL, account="PL0XUEE")
         self.assertFalse(actions.empty())
 
     def test_unknown_items_are_refused(self):
         self.first_sync()
-        self.refused("mark_read", {"key": "notif:9000000999"}, code="not_found")
+        self.refused("mark_read", {"key": "notif:9000000999", "seen": self.SEEN}, code="not_found")
         self.refused("approve_run", {"repo": "pl0xuee/kvistcode", "runId": 7000000002}, code="not_found")
 
     def test_local_only_mark_read_hides_without_a_request(self):
         self.first_sync()
-        actions, sent = self.queue("mark_read", {"key": "run:123"})
+        actions, sent = self.queue("mark_read", {"key": "run:123", "seen": 0})
         self.assertTrue(actions.empty())
         self.assertTrue(sent and sent[0]["ok"])
         self.assertIn("run:123", self.hidden())
 
     def test_local_only_mark_read_is_bound_to_the_account_too(self):
         self.first_sync()
-        self.refused("mark_read", {"key": "run:124"}, account="someone-else")
+        self.refused("mark_read", {"key": "run:124", "seen": 0}, account="someone-else")
         self.switch_unverified()
-        self.refused("mark_read", {"key": "run:124"})
+        self.refused("mark_read", {"key": "run:124", "seen": 0})
         self.h.auth.mark_rejected()  # signed out: no token at all
-        self.refused("mark_read", {"key": "run:125"})
+        self.refused("mark_read", {"key": "run:125", "seen": 0})
         self.assertEqual(self.hidden(), [], "nothing hidden")
 
     def local(self, cmd, params, account=ME):
@@ -821,12 +815,106 @@ class QueuedActions(EngineTestCase):
         self.local("snooze", {"key": "run:124", "minutes": 60})
         self.assertTrue({"run:123", "run:124"} <= set(self.hidden()))
 
+    def t_ms(self, tid):
+        return self.h.engine.thread_updated(tid)
+
+    def accept_patches(self):
+        self.h.transport.routes.insert(0, {"method": "PATCH", "path": "/notifications/threads/",
+                                           "responses": [{"status": 205, "json": None}]})
+
+    def test_mark_all_read_marks_exactly_the_confirmed_threads(self):
+        self.first_sync()
+        self.accept_patches()
+        n = len(self.h.transport.calls)
+        actions, sent = self.queue("mark_all_read", {"items": [
+            {"key": "notif:9000000001", "seen": self.t_ms(9000000001)},
+            {"key": "notif:9000000003", "seen": self.t_ms(9000000003)}]})
+        rid, fn, data = actions.get_nowait()
+        self.assertEqual(data, {"marked": 2, "skipped": 0, "skippedKeys": []})
+        self.assertEqual(set(self.hidden()), {"notif:9000000001", "notif:9000000003"},
+                         "only the confirmed threads are hidden, no CI or other items")
+        fn()
+        calls = [(c["method"], c["url"]) for c in self.h.transport.calls[n:]]
+        self.assertIn(("PATCH", engine_mod.API + "/notifications/threads/9000000001"), calls)
+        self.assertIn(("PATCH", engine_mod.API + "/notifications/threads/9000000003"), calls)
+        self.assertFalse([c for c in calls if c == ("PUT", engine_mod.API + "/notifications")
+                          or "threads/9000000002" in c[1]], "no account-wide write, nothing unconfirmed")
+
+    def test_mark_all_read_skips_threads_changed_since_shown(self):
+        self.first_sync()
+        actions, sent = self.queue("mark_all_read", {"items": [
+            {"key": "notif:9000000001", "seen": self.t_ms(9000000001) - 1},  # new activity since
+            {"key": "notif:9000000999", "seen": self.SEEN},                   # not this account's
+            {"key": "notif:9000000002", "seen": self.t_ms(9000000002)}]})
+        _, fn, data = actions.get_nowait()
+        self.assertEqual(data, {"marked": 1, "skipped": 2, "skippedKeys": ["notif:9000000001", "notif:9000000999"]})
+        self.assertEqual(self.hidden(), ["notif:9000000002"])
+        # nothing left to mark: a reply, no job
+        actions, sent = self.queue("mark_all_read", {"items": [
+            {"key": "notif:9000000001", "seen": 0}]})
+        self.assertTrue(actions.empty())
+        self.assertEqual(sent[0]["data"], {"marked": 0, "skipped": 1, "skippedKeys": ["notif:9000000001"]})
+
+    def test_mark_read_refuses_a_thread_changed_since_shown(self):
+        self.first_sync()
+        for cmd in ("mark_read", "mute_thread"):
+            self.refused(cmd, {"key": "notif:9000000001", "seen": self.t_ms(9000000001) - 1}, code="changed")
+        self.assertEqual(self.hidden(), [])
+        actions, _ = self.queue("mark_read", {"key": "notif:9000000001", "seen": self.t_ms(9000000001)})
+        self.assertFalse(actions.empty())
+
+    def test_failed_mark_shows_the_unmarked_threads_again(self):
+        self.first_sync()
+        self.accept_patches()
+        actions, _ = self.queue("mark_all_read", {"items": [
+            {"key": "notif:9000000001", "seen": self.SEEN}, {"key": "notif:9000000002", "seen": self.SEEN}]})
+        _, fn, _ = actions.get_nowait()
+        real = self.h.engine.client.request
+        calls = []
+
+        def fail_second(method, url, *a, **kw):
+            calls.append(url)
+            if len(calls) == 2:
+                raise httpclient.ApiError("boom", 500)
+            return real(method, url, *a, **kw)
+        self.h.engine.client.request = fail_second
+        try:
+            with self.assertRaises(httpclient.ApiError):
+                fn()
+        finally:
+            self.h.engine.client.request = real
+        self.assertEqual(self.hidden(), ["notif:9000000001"], "the unmarked thread is shown again")
+
+    def test_threads_filtered_out_of_the_inbox_are_refused(self):
+        self.first_sync()
+        self.h.engine.cmd_set_config({"mutedRepos": ["acme/widgets"]})  # 9000000001 and 2
+        for cmd in ("mark_read", "mute_thread"):
+            self.refused(cmd, {"key": "notif:9000000001", "seen": self.SEEN}, code="not_found")
+        actions, sent = self.queue("mark_all_read", {"items": [
+            {"key": "notif:9000000002", "seen": self.SEEN}, {"key": "notif:9000000002", "seen": self.SEEN}]})
+        self.assertTrue(actions.empty())
+        self.assertEqual(sent[0]["data"], {"marked": 0, "skipped": 1, "skippedKeys": ["notif:9000000002"]},
+                         "a key listed twice counts once")
+        self.assertEqual(self.hidden(), [])
+
+    def test_failed_mark_keeps_an_earlier_snooze(self):
+        self.first_sync()
+        e = self.h.engine
+        e.cmd_snooze("notif:9000000001", 60)
+        until = e.store.hidden_all()["notif:9000000001"]["until"]
+        actions, _ = self.queue("mark_read", {"key": "notif:9000000001", "seen": self.SEEN})
+        _, fn, _ = actions.get_nowait()
+        self.assertEqual(e.store.hidden_all()["notif:9000000001"]["until"], 0, "hidden as read")
+        with self.assertRaises(httpclient.ApiError):
+            fn()  # no PATCH route: GitHub answers 404
+        self.assertEqual(e.store.hidden_all()["notif:9000000001"]["until"], until, "still snoozed, not shown early")
+
     def test_enterprise_managed_user_login(self):
         self.first_sync()
         AccountSwitch.switch_token(self, "jdoe_acme")
         self.h.sync()
         self.assertEqual(self.h.snapshot()["auth"]["login"], "jdoe_acme")
-        actions, sent = self.queue("mark_all_read", {}, account="jdoe_acme")
+        actions, sent = self.queue("mark_all_read", self.ALL, account="jdoe_acme")
         self.assertTrue(sent or not actions.empty())
 
     def test_notification_without_an_account(self):
@@ -863,7 +951,7 @@ class QueuedActions(EngineTestCase):
 
     def test_queued_job_is_bound_to_the_account_at_queue_time(self):
         self.first_sync()
-        actions, _ = self.queue("mark_all_read", {})
+        actions, _ = self.queue("mark_all_read", self.ALL)
         _, fn, _ = actions.get_nowait()
         self.switch_unverified()
         n = len(self.h.transport.calls)

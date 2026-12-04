@@ -85,7 +85,7 @@ omarchy-shell pl0xuee.pingarchy snoozeAll 60     # minutes; 0 resumes
 
 ## Notifications
 
-Anything set to **Notify** pops up as an Omarchy notification with **Open** and **Mark read** buttons. Pingarchy is careful not to be noisy:
+Anything set to **Notify** pops up as an Omarchy notification with **Open** and **Mark read** buttons. They act on the item as the card shows it: if Pingarchy has seen new activity on it since, it stays unread. Summaries only have **Open panel**; **Mark all read** in the panel marks exactly the notifications it counts, and asks first. Pingarchy is careful not to be noisy:
 
 - The first sync, and any repo seen for the first time, only records what exists. No backlog flood.
 - Each event notifies once, ever, even across restarts.

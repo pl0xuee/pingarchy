@@ -1521,15 +1521,18 @@ class Engine:
         self.on_change()
         return self.thread_id_of(key)
 
-    def local_mark_all_read(self) -> str | None:
-        now_ms = int(self.clock() * 1000)
-        snap = self.snapshot()
-        rows = [(it["key"], 0, it["updatedAt"]) for it in snap["inbox"] + snap["ci"]]
-        self.store.hide_many(rows, now_ms)
-        with self.lock:
-            newest = max((t.get("updated_at", "") for t in self.threads), default="")
-        self.on_change()
-        return newest or None
+    def hidden_before(self, keys) -> dict:
+        """The hidden rows of `keys` now, to undo a hide (local_unhide)."""
+        rows = self.store.hidden_all()
+        return {k: rows[k] for k in keys if k in rows}
+
+    def local_unhide(self, keys, before: dict) -> None:
+        """Undo a local hide for threads a failed GitHub call left unread,
+        back to how they were (a snoozed thread stays snoozed)."""
+        keys = list(keys)
+        if keys:
+            self.store.restore_hidden(keys, before)
+            self.on_change()
 
     # Write actions. Each is bound to the account verified when it was
     # requested (verified_account); the client refuses to send it with any
@@ -1552,11 +1555,25 @@ class Engine:
             return ""
         return fp
 
+    def thread_updated(self, thread_id: int) -> int | None:
+        """When a thread the inbox can show last changed (ms), as last
+        fetched; None unless it is one of the current account's inbox items
+        that passes the filters (muted repos, bots, orgs...). A thread the
+        user cannot see in Pingarchy can't be marked or muted from it."""
+        with self.lock:
+            rec = self.notif_recs.get(f"notif:{thread_id}")
+            if rec is None or not rec.get("item"):
+                return None
+            it = rec["item"]
+            until = (rec.get("meta") or {}).get("until")
+            if (not is_github_url(it.get("url", "")) or (until and self.clock() * 1000 >= until)
+                    or not self.visible(it, rec.get("meta"))):
+                return None
+            return int(it.get("updatedAt") or rec.get("updated") or 0)
+
     def known_thread(self, thread_id: int) -> bool:
         """thread_id is one of the current account's notification threads."""
-        with self.lock:
-            return (f"notif:{thread_id}" in self.notif_recs
-                    or any(valid_id(t.get("id")) == thread_id for t in self.threads))
+        return self.thread_updated(thread_id) is not None
 
     def known_run(self, repo: str, run_id: int, approve: bool) -> str:
         """The repo name as stored if run_id is a current CI item there that
@@ -1575,11 +1592,22 @@ class Engine:
     def remote_mark_read(self, thread_id: int, account: str) -> None:
         self.client.request("PATCH", f"{API}/notifications/threads/{thread_id}", account=account)
 
-    def remote_mark_all_read(self, last_read_at: str, account: str) -> None:
-        self.client.request("PUT", f"{API}/notifications", {"last_read_at": last_read_at, "read": True},
-                            account=account)
-        self.src["notifications"].forced = True
-        self.wake.set()
+    def remote_mark_threads(self, thread_ids, account: str, before: dict) -> None:
+        """Mark exactly these threads read, one PATCH each. There is no
+        account-wide PUT /notifications: that would also mark threads the
+        user never saw (filtered, hidden, or newer than the confirmation).
+        On a failure the threads not yet marked are shown again."""
+        done = 0
+        try:
+            for tid in thread_ids:
+                self.client.request("PATCH", f"{API}/notifications/threads/{tid}", account=account)
+                done += 1
+        except Exception:
+            self.local_unhide([f"notif:{t}" for t in thread_ids[done:]], before)
+            raise
+        finally:
+            self.src["notifications"].forced = True
+            self.wake.set()
 
     def remote_mute(self, thread_id: int, account: str) -> None:
         self.client.request("PUT", f"{API}/notifications/threads/{thread_id}/subscription", {"ignored": True},

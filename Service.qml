@@ -115,7 +115,10 @@ Item {
   property string actionError: ""
   function showToast(text) { toast = Model.plain(text, 120); toastTimer.restart() }
   function _actionFailed(error) {
-    actionError = Model.plain(error && error.message ? error.message : strings.t("error.generic", "Something went wrong"), 160)
+    var code = error && error.code
+    if (code === "changed") actionError = strings.t("error.changed", "That has new activity since you saw it, so nothing was changed")
+    else if (code === "account_changed") actionError = strings.t("error.accountChanged", "That was for a different GitHub account. Nothing was changed.")
+    else actionError = Model.plain(error && error.message ? error.message : strings.t("error.generic", "Something went wrong"), 160)
     actionErrorTimer.restart()
   }
   Timer { id: toastTimer; interval: 2000; onTriggered: root.toast = "" }
@@ -289,10 +292,19 @@ Item {
   }
 
   // Open an item on GitHub; reading it there counts as read here too.
-  function openItem(item, account) {
+  // `seen` is the version the user saw (see markRead).
+  function openItem(item, account, seen) {
     if (!item) return
     if (!openUrl(item.url)) return
-    if (item.threadId > 0 && item.unread && sameAccount(_accountFor(account))) markRead(item, true, account)
+    if (item.threadId > 0 && item.unread && sameAccount(_accountFor(account))) markRead(item, true, account, seen)
+  }
+
+  // A thread is marked read only as the user saw it: `seen` is its
+  // updatedAt then (default: as shown now). If it has changed since, the
+  // backend leaves it unread (code "changed") instead of marking the new
+  // activity read unseen.
+  function _seenOf(item, seen) {
+    return seen === undefined ? (Number(item.updatedAt) || 0) : (Number(seen) || 0)
   }
 
   // ------------------------------------------------- GitHub write actions
@@ -317,28 +329,51 @@ Item {
     else _actionFailed({ code: "account_changed", message: strings.t("error.accountChanged", "That was for a different GitHub account. Nothing was changed.") })
   }
 
-  function markRead(item, quietly, account) {
+  function markRead(item, quietly, account, seen) {
     if (!item || !item.key) return
     var acct = _accountFor(account)
     if (!sameAccount(acct)) { _wrongAccount(); return }
     _hide(item.key)
-    request("mark_read", { key: item.key, account: acct }, function(ok, data, error) {
+    request("mark_read", { key: item.key, seen: _seenOf(item, seen), account: acct }, function(ok, data, error) {
       if (!ok) { _unhide(item.key); _actionFailed(error) }
       else if (!quietly) showToast(strings.t("toast.markedRead", "Marked as read"))
     }, 30000)
   }
 
-  function markAllRead(account) {
+  // The unread notification threads on screen, as the user sees them now:
+  // what "Mark all read" counts in its confirmation and then marks.
+  function unreadThreads() {
+    var out = []
+    for (var i = 0; i < inbox.length && out.length < 200; i++) {
+      const it = inbox[i]
+      if (it && it.threadId > 0 && it.unread) out.push({ key: it.key, seen: Number(it.updatedAt) || 0 })
+    }
+    return out
+  }
+
+  // Marks exactly `threads` (from unreadThreads() when the confirmation
+  // opened), never the whole GitHub inbox: nothing filtered out, hidden, or
+  // newer than what was confirmed. Threads that changed since stay unread.
+  function markAllRead(account, threads) {
     var acct = _accountFor(account)
     if (!sameAccount(acct)) { _wrongAccount(); return }
+    var items = Array.isArray(threads) ? threads.slice(0, 200) : []
+    if (items.length === 0) return
+    var keys = items.map(function(t) { return t.key })
     var stamp = Date.now()
     var next = Object.assign({}, _hidden)
-    for (var i = 0; i < inbox.length; i++) if (inbox[i].threadId > 0) next[inbox[i].key] = stamp
+    for (const k of keys) next[k] = stamp
     _hidden = next
-    request("mark_all_read", { account: acct }, function(ok, data, error) {
-      if (!ok) { _hidden = ({}); _actionFailed(error) }
-      else showToast(strings.t("toast.allRead", "All caught up"))
-    }, 30000)
+    request("mark_all_read", { items: items, account: acct }, function(ok, data, error) {
+      if (!ok) { for (const k of keys) _unhide(k); _actionFailed(error); return }
+      var skippedKeys = data && Array.isArray(data.skippedKeys) ? data.skippedKeys : []
+      for (const k of skippedKeys) _unhide(k)  // left unread: show them again now
+      var skipped = data ? (data.skipped | 0) : 0
+      if (skipped > 0) {
+        refresh(true)
+        showToast(Model.fmt(strings.tn("toast.someChanged", skipped, "%1 had new activity and stayed unread"), skipped))
+      } else showToast(strings.t("toast.allRead", "All caught up"))
+    }, 900000)  // up to 200 calls, one after another
   }
 
   function muteThread(item, account) {
@@ -346,7 +381,7 @@ Item {
     var acct = _accountFor(account)
     if (!sameAccount(acct)) { _wrongAccount(); return }
     _hide(item.key)
-    request("mute_thread", { key: item.key, account: acct }, function(ok, data, error) {
+    request("mute_thread", { key: item.key, seen: _seenOf(item), account: acct }, function(ok, data, error) {
       if (!ok) { _unhide(item.key); _actionFailed(error) }
       else showToast(strings.t("toast.threadMuted", "Thread muted on GitHub"))
     }, 30000)
@@ -475,11 +510,11 @@ Item {
     _drainNotifications()
   }
 
-  function _newToken(key, url, account) {
+  function _newToken(key, url, account, seen) {
     var token = ""
     for (var i = 0; i < 4; i++) token += Math.floor(Math.random() * 0x100000000).toString(16).padStart(8, "0")
     var tokens = Object.assign({}, _notifyTokens)
-    tokens[token] = { key: key, url: url, login: String(account || "").toLowerCase() }
+    tokens[token] = { key: key, url: url, login: String(account || "").toLowerCase(), seen: Number(seen) || 0 }
     var all = Object.keys(tokens)
     if (all.length > 200) delete tokens[all[0]]
     _notifyTokens = tokens
@@ -501,15 +536,19 @@ Item {
     if (summary && /^[0-9]{1,10}$/.test(_summaryId)) params.replacesId = Number(_summaryId)
     var key = String(c.key || "")
     if (!summary && /^[a-z_]{1,20}:[A-Za-z0-9:_.\/-]{1,180}$/.test(key)) {
-      var token = _newToken(key, c.url, account)
+      // the version the card shows: its buttons mark that, not newer activity
+      const shown = Array.isArray(data.items) && data.items[0] ? data.items[0].updatedAt : 0
+      var token = _newToken(key, c.url, account, shown)
       params.actions = [
         { label: strings.t("notify.open", "Open"), argv: ["omarchy-shell", Model.PLUGIN_ID, "openItem", token] },
         { label: strings.t("notify.markRead", "Mark read"), argv: ["omarchy-shell", Model.PLUGIN_ID, "markRead", token] }
       ]
     } else {
+      // A summary lists a few examples of more events, so it has no button
+      // that marks anything: Mark all read is in the panel, which shows and
+      // counts exactly what it marks and asks first.
       params.actions = [
-        { label: strings.t("notify.openPanel", "Open panel"), argv: ["omarchy-shell", "shell", "summon", Model.PLUGIN_ID] },
-        { label: strings.t("notify.markAllRead", "Mark all read"), argv: ["omarchy-shell", Model.PLUGIN_ID, "markSummaryRead", _newToken("summary", "", account)] }
+        { label: strings.t("notify.openPanel", "Open panel"), argv: ["omarchy-shell", "shell", "summon", Model.PLUGIN_ID] }
       ]
     }
     _notifyBusy = true
@@ -554,10 +593,10 @@ Item {
       }
       var k = tok.key
       var item = root.findItem(k)
-      if (item) { root.openItem(item, tok.login); return "ok" }
+      if (item) { root.openItem(item, tok.login, tok.seen); return "ok" }
       if (tok.url && root.openUrl(tok.url)) {
         if (!/^notif:/.test(k)) root.request("dismiss", { key: k, account: tok.login })
-        else root.request("mark_read", { key: k, account: tok.login })
+        else root.request("mark_read", { key: k, seen: tok.seen, account: tok.login })
         return "ok"
       }
       Qt.openUrlExternally(Model.NOTIFICATIONS_URL)
@@ -571,23 +610,22 @@ Item {
       var item = root.findItem(k)
       if (item && !(item.threadId > 0)) { root.dismiss(item, tok.login); return "ok" }
       if (!item && !/^notif:/.test(k)) { root.request("dismiss", { key: k, account: tok.login }); return "ok" }
-      if (item) root.markRead(item, true, tok.login)
-      else root.request("mark_read", { key: k, account: tok.login })
+      if (item) root.markRead(item, true, tok.login, tok.seen)
+      else root.request("mark_read", { key: k, seen: tok.seen, account: tok.login })
       return "ok"
     }
-    // The tokenless "Mark all read" button on summary cards sent by
-    // Pingarchy 0.1.0-0.1.3. It names no account, so it no longer marks
-    // anything: it opens the panel, where Mark all read asks first.
+    // The "Mark all read" buttons on summary cards sent by earlier
+    // versions: `markAllRead` (0.1.0-0.1.3, no account) and
+    // `markSummaryRead <token>` (0.1.4-0.1.6). A summary shows only a few
+    // examples, so neither marks anything any more: they open the panel,
+    // where Mark all read counts exactly what it marks and asks first.
     function markAllRead(): string {
       Quickshell.execDetached(["omarchy-shell", "shell", "summon", Model.PLUGIN_ID])
       return "gone"
     }
-    // The summary card's button: only for the account the summary was about.
     function markSummaryRead(ref: string): string {
-      var tok = root._notifyTokens[String(ref || "")]
-      if (!root._tokenValid(tok) || tok.key !== "summary") return "gone"
-      root.markAllRead(tok.login)
-      return "ok"
+      Quickshell.execDetached(["omarchy-shell", "shell", "summon", Model.PLUGIN_ID])
+      return "gone"
     }
     function refresh(): string { root.refresh(true); return "ok" }
     function snoozeAll(minutes: int): string {

@@ -73,14 +73,26 @@ class ValidateTests(unittest.TestCase):
         self.assertEqual(validate("snooze_all", {"minutes": 0}), {"minutes": 0})
         self.assertEqual(validate("rerun_failed", {"repo": "pl0xuee/kvist.code", "runId": 2**53 - 1, "account": "pl0xuee"}),
                          {"repo": "pl0xuee/kvist.code", "runId": 2**53 - 1, "account": "pl0xuee"})
-        self.assertEqual(validate("mark_all_read", {"account": "a-b"}), {"account": "a-b"})
-        self.assertEqual(validate("mark_read", {"key": "notif:1", "account": "A" * 39}),
-                         {"key": "notif:1", "account": "A" * 39})
+        items = [{"key": "notif:1", "seen": 5}, {"key": "notif:9000000001", "seen": 0}]
+        self.assertEqual(validate("mark_all_read", {"items": items, "account": "a-b"}), {"items": items, "account": "a-b"})
+        self.assertEqual(validate("mark_read", {"key": "notif:1", "seen": 7, "account": "A" * 39}),
+                         {"key": "notif:1", "seen": 7, "account": "A" * 39})
         self.assertEqual(validate("dismiss", {"key": "run:1", "account": "pl0xuee"}), {"key": "run:1", "account": "pl0xuee"})
-        self.assertEqual(validate("mark_all_read", {"account": "jdoe_acme"}), {"account": "jdoe_acme"})
+        self.assertEqual(validate("mark_all_read", {"items": items, "account": "jdoe_acme"})["account"], "jdoe_acme")
+
+    def test_mark_all_read_names_each_thread(self):
+        ok = {"key": "notif:1", "seen": 1}
+        for items in (None, [], "notif:1", [ok] * 201, [{"key": "run:1", "seen": 1}], [{"key": "notif:01", "seen": 1}],
+                      [{"key": "notif:1\n", "seen": 1}], [{"key": "notif:1"}], [{"key": "notif:1", "seen": -1}], ["notif:1"]):
+            p = {"account": "a"}
+            if items is not None:
+                p["items"] = items
+            self.assertEqual(self.code("mark_all_read", p), "bad_params", items)
+        self.assertEqual(self.code("mark_read", {"key": "notif:1", "account": "a"}), "bad_params", "seen required")
 
     def test_write_commands_need_a_valid_account(self):
-        base = {"mark_read": {"key": "notif:1"}, "mute_thread": {"key": "notif:1"}, "mark_all_read": {},
+        base = {"mark_read": {"key": "notif:1", "seen": 1}, "mute_thread": {"key": "notif:1", "seen": 1},
+                "mark_all_read": {"items": [{"key": "notif:1", "seen": 1}]},
                 "dismiss": {"key": "run:1"}, "snooze": {"key": "run:1", "minutes": 60},
                 "rerun_failed": {"repo": "a/b", "runId": 1}, "approve_run": {"repo": "a/b", "runId": 1}}
         for cmd, params in base.items():

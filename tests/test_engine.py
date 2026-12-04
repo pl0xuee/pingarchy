@@ -2,11 +2,13 @@ import unittest
 
 import support
 from support import Harness, iso, ok, run, thread
+from backend import daemon as daemon_mod
 from backend import engine as engine_mod
 from backend import httpclient
 from backend.protocol import CommandError
 
 BIG = 2**52  # a "seen" no fixture is newer than
+NO_LIMIT = float("inf")  # a write deadline that never passes
 
 
 def serve(h, path, updated_ms):
@@ -572,7 +574,7 @@ class StatesAndCommands(EngineTestCase):
         self.first_sync()
         d = self.h.engine.diagnostics()
         self.assertNotIn(support.TOKEN, repr(d))
-        self.assertEqual(d["version"], "0.1.9")
+        self.assertEqual(d["version"], "0.1.10")
         self.assertIn("notifications", d["sources"])
 
 
@@ -645,12 +647,12 @@ class AccountSwitch(EngineTestCase):
         self.h.auth.load()
         self.assertEqual(e.verified_account(), "", "new token not verified yet")
         n = len(self.h.transport.calls)
-        result = {"marked": 0, "skipped": 0, "skippedKeys": []}
-        for action in (lambda: e.remote_mark_threads([(9000000001, BIG)], account, {}, result),
-                       lambda: e.remote_mark_read(9000000001, account, BIG),
-                       lambda: e.remote_mute(9000000001, account, BIG, {}),
-                       lambda: e.remote_rerun("pl0xuee/kvistcode", 7000000002, account, BIG),
-                       lambda: e.remote_approve("pl0xuee/kvistcode", 7000000002, account, BIG)):
+        result = {"marked": 0, "skipped": 0, "skippedKeys": [], "expired": 0}
+        for action in (lambda: e.remote_mark_threads([(9000000001, BIG)], account, {}, result, NO_LIMIT),
+                       lambda: e.remote_mark_read(9000000001, account, BIG, NO_LIMIT),
+                       lambda: e.remote_mute(9000000001, account, BIG, {}, NO_LIMIT),
+                       lambda: e.remote_rerun("pl0xuee/kvistcode", 7000000002, account, BIG, NO_LIMIT),
+                       lambda: e.remote_approve("pl0xuee/kvistcode", 7000000002, account, BIG, NO_LIMIT)):
             with self.assertRaises(httpclient.AccountChanged):
                 action()
         self.assertEqual(self.h.transport.calls[n:], [], "nothing reached GitHub")
@@ -661,7 +663,7 @@ class AccountSwitch(EngineTestCase):
         serve_thread(self.h, 9000000001)
         n = len(self.h.transport.calls)
         try:
-            e.remote_mark_read(9000000001, e.verified_account(), BIG)
+            e.remote_mark_read(9000000001, e.verified_account(), BIG, NO_LIMIT)
         except httpclient.ApiError:
             pass  # the fixture has no route for it; only the request matters
         self.assertEqual([c["url"] for c in self.writes(n)],
@@ -847,11 +849,12 @@ class QueuedActions(EngineTestCase):
         actions, sent = self.queue("mark_all_read", {"items": [
             {"key": "notif:9000000001", "seen": self.t_ms(9000000001)},
             {"key": "notif:9000000003", "seen": self.t_ms(9000000003)}]})
-        rid, fn, data = actions.get_nowait()
+        job = actions.get_nowait()
+        fn, data = job.fn, job.data
         self.assertEqual(set(self.hidden()), {"notif:9000000001", "notif:9000000003"},
                          "only the confirmed threads are hidden, no CI or other items")
         fn()
-        self.assertEqual(data, {"marked": 2, "skipped": 0, "skippedKeys": []})
+        self.assertEqual(data, {"marked": 2, "skipped": 0, "skippedKeys": [], "expired": 0})
         calls = [(c["method"], c["url"]) for c in self.h.transport.calls[n:]]
         self.assertIn(("PATCH", engine_mod.API + "/notifications/threads/9000000001"), calls)
         self.assertIn(("PATCH", engine_mod.API + "/notifications/threads/9000000003"), calls)
@@ -864,14 +867,15 @@ class QueuedActions(EngineTestCase):
             {"key": "notif:9000000001", "seen": self.t_ms(9000000001) - 1},  # new activity since
             {"key": "notif:9000000999", "seen": self.SEEN},                   # not this account's
             {"key": "notif:9000000002", "seen": self.t_ms(9000000002)}]})
-        _, fn, data = actions.get_nowait()
-        self.assertEqual(data, {"marked": 0, "skipped": 2, "skippedKeys": ["notif:9000000001", "notif:9000000999"]})
+        job = actions.get_nowait()
+        fn, data = job.fn, job.data
+        self.assertEqual(data, {"marked": 0, "skipped": 2, "skippedKeys": ["notif:9000000001", "notif:9000000999"], "expired": 0})
         self.assertEqual(self.hidden(), ["notif:9000000002"])
         # nothing left to mark: a reply, no job
         actions, sent = self.queue("mark_all_read", {"items": [
             {"key": "notif:9000000001", "seen": 0}]})
         self.assertTrue(actions.empty())
-        self.assertEqual(sent[0]["data"], {"marked": 0, "skipped": 1, "skippedKeys": ["notif:9000000001"]})
+        self.assertEqual(sent[0]["data"], {"marked": 0, "skipped": 1, "skippedKeys": ["notif:9000000001"], "expired": 0})
 
     def test_mark_read_refuses_a_thread_changed_since_shown(self):
         self.first_sync()
@@ -888,7 +892,7 @@ class QueuedActions(EngineTestCase):
         serve_thread(self.h, 9000000002)
         actions, _ = self.queue("mark_all_read", {"items": [
             {"key": "notif:9000000001", "seen": self.SEEN}, {"key": "notif:9000000002", "seen": self.SEEN}]})
-        _, fn, _ = actions.get_nowait()
+        fn = actions.get_nowait().fn
         real = self.h.engine.client.request
 
         def fail_second(method, url, *a, **kw):
@@ -911,7 +915,7 @@ class QueuedActions(EngineTestCase):
         actions, sent = self.queue("mark_all_read", {"items": [
             {"key": "notif:9000000002", "seen": self.SEEN}, {"key": "notif:9000000002", "seen": self.SEEN}]})
         self.assertTrue(actions.empty())
-        self.assertEqual(sent[0]["data"], {"marked": 0, "skipped": 1, "skippedKeys": ["notif:9000000002"]},
+        self.assertEqual(sent[0]["data"], {"marked": 0, "skipped": 1, "skippedKeys": ["notif:9000000002"], "expired": 0},
                          "a key listed twice counts once")
         self.assertEqual(self.hidden(), [])
 
@@ -922,7 +926,7 @@ class QueuedActions(EngineTestCase):
         e.cmd_snooze("notif:9000000001", 60)
         until = e.store.hidden_all()["notif:9000000001"]["until"]
         actions, _ = self.queue("mark_read", {"key": "notif:9000000001", "seen": self.SEEN})
-        _, fn, _ = actions.get_nowait()
+        fn = actions.get_nowait().fn
         self.assertEqual(e.store.hidden_all()["notif:9000000001"]["until"], 0, "hidden as read")
         with self.assertRaises(httpclient.ApiError):
             fn()  # no PATCH route: GitHub answers 404
@@ -937,9 +941,10 @@ class QueuedActions(EngineTestCase):
         n = len(self.h.transport.calls)
         actions, _ = self.queue("mark_all_read", {"items": [
             {"key": "notif:9000000001", "seen": t1}, {"key": "notif:9000000003", "seen": t3}]})
-        _, fn, data = actions.get_nowait()
+        job = actions.get_nowait()
+        fn, data = job.fn, job.data
         fn()
-        self.assertEqual(data, {"marked": 1, "skipped": 1, "skippedKeys": ["notif:9000000001"]})
+        self.assertEqual(data, {"marked": 1, "skipped": 1, "skippedKeys": ["notif:9000000001"], "expired": 0})
         patched = [c["url"] for c in self.h.transport.calls[n:] if c["method"] == "PATCH"]
         self.assertEqual(patched, [engine_mod.API + "/notifications/threads/9000000003"])
         self.assertEqual(self.hidden(), ["notif:9000000003"], "the changed thread is shown again")
@@ -952,7 +957,7 @@ class QueuedActions(EngineTestCase):
         for cmd in ("mark_read", "mute_thread"):
             n = len(self.h.transport.calls)
             actions, _ = self.queue(cmd, {"key": "notif:9000000001", "seen": t1})
-            _, fn, _ = actions.get_nowait()
+            fn = actions.get_nowait().fn
             with self.assertRaises(engine_mod.Changed):
                 fn()
             self.assertEqual([c for c in self.h.transport.calls[n:] if c["method"] != "GET"], [], cmd)
@@ -973,7 +978,8 @@ class QueuedActions(EngineTestCase):
 
     def mute(self, seen):
         actions, _ = self.queue("mute_thread", {"key": "notif:9000000001", "seen": seen})
-        _, fn, data = actions.get_nowait()
+        job = actions.get_nowait()
+        fn, data = job.fn, job.data
         self.assertEqual(self.hidden(), ["notif:9000000001"])
         n = len(self.h.transport.calls)
         fn()
@@ -1007,6 +1013,123 @@ class QueuedActions(EngineTestCase):
         self.assertEqual(data, {"markedRead": False})
         self.assertEqual(self.hidden(), [])
 
+    def late_after(self, method):
+        """Make time run out right after the first `method` request."""
+        real = self.h.engine.client.request
+
+        def request(m, *a, **k):
+            res = real(m, *a, **k)
+            if m == method:
+                self.h.clock.advance(daemon_mod.ACTION_WINDOW_S + daemon_mod.MARK_ALL_WINDOW_S)
+            return res
+        self.h.engine.client.request = request
+
+    def writes_after(self, n):
+        return [(c["method"], c["url"]) for c in self.h.transport.calls[n:] if c["method"] != "GET"]
+
+    def test_no_write_starts_after_its_window(self):
+        self.first_sync()
+        self.accept_patches()
+        shown = self.ci_run()
+        serve_thread(self.h, 9000000001)
+        serve(self.h, "/repos/pl0xuee/kvistcode/actions/runs/7000000002", shown)
+        run = {"repo": "pl0xuee/kvistcode", "runId": 7000000002, "seen": shown}
+        for cmd, params in (("rerun_failed", run),
+                            ("mark_read", {"key": "notif:9000000001", "seen": self.t_ms(9000000001)}),
+                            ("mute_thread", {"key": "notif:9000000001", "seen": self.t_ms(9000000001)})):
+            actions, _ = self.queue(cmd, params)
+            fn = actions.get_nowait().fn
+            self.h.clock.advance(daemon_mod.ACTION_WINDOW_S)  # waited in the queue
+            n = len(self.h.transport.calls)
+            with self.assertRaises(engine_mod.Expired) as cm:
+                fn()
+            self.assertEqual(cm.exception.code, "expired")
+            self.assertEqual(self.h.transport.calls[n:], [], f"{cmd}: no request at all, not even the check")
+            self.assertEqual(self.hidden(), [], "shown again")
+
+    def test_approval_is_not_sent_after_its_window(self):
+        self.first_sync()
+        self.h.set_data(lambda d: d["runs"]["pl0xuee/kvistcode"].update(workflow_runs=[
+            run(7000000007, status="action_required", updated=iso(self.h.clock() - 60))]))
+        self.h.sync()
+        shown = self.h.engine.run_shown("pl0xuee/kvistcode", 7000000007, True)[1]
+        self.assertTrue(shown)
+        serve(self.h, "/repos/pl0xuee/kvistcode/actions/runs/7000000007", shown)
+        actions, _ = self.queue("approve_run", {"repo": "pl0xuee/kvistcode", "runId": 7000000007, "seen": shown})
+        fn = actions.get_nowait().fn
+        self.h.clock.advance(daemon_mod.ACTION_WINDOW_S)
+        n = len(self.h.transport.calls)
+        with self.assertRaises(engine_mod.Expired):
+            fn()
+        self.assertEqual(self.writes_after(n), [])
+
+    def test_writes_stop_when_the_backend_stops(self):
+        self.first_sync()
+        self.accept_patches()
+        serve_thread(self.h, 9000000001)
+        actions, _ = self.queue("mark_read", {"key": "notif:9000000001", "seen": self.t_ms(9000000001)})
+        fn = actions.get_nowait().fn
+        self.h.engine.halt.set()
+        n = len(self.h.transport.calls)
+        with self.assertRaises(engine_mod.Expired):
+            fn()
+        self.assertEqual(self.writes_after(n), [])
+
+    def test_mute_out_of_time_after_the_mute_stays_unread(self):
+        self.first_sync()
+        t1 = self.t_ms(9000000001)
+        url = self.mute_routes(t1, t1)
+        self.late_after("PUT")
+        data, calls = self.mute(t1)
+        self.assertEqual(calls, [("GET", url), ("PUT", url + "/subscription")])
+        self.assertEqual(data, {"markedRead": False})
+        self.assertEqual(self.hidden(), [])
+
+    def test_mark_all_read_leaves_threads_not_reached_in_time_unread(self):
+        self.first_sync()
+        self.accept_patches()
+        serve_thread(self.h, 9000000001)
+        serve_thread(self.h, 9000000003)
+        actions, _ = self.queue("mark_all_read", {"items": [
+            {"key": "notif:9000000001", "seen": self.t_ms(9000000001)},
+            {"key": "notif:9000000003", "seen": self.t_ms(9000000003)}]})
+        job = actions.get_nowait()
+        self.late_after("PATCH")
+        n = len(self.h.transport.calls)
+        job.fn()
+        t1 = engine_mod.API + "/notifications/threads/9000000001"
+        self.assertEqual([(c["method"], c["url"]) for c in self.h.transport.calls[n:]], [("GET", t1), ("PATCH", t1)])
+        self.assertEqual(job.data, {"marked": 1, "skipped": 0, "skippedKeys": ["notif:9000000003"], "expired": 1})
+        self.assertEqual(self.hidden(), ["notif:9000000001"], "the unmarked one is shown again")
+
+    def test_a_job_that_waits_past_its_deadline_is_answered_unsent(self):
+        from types import SimpleNamespace
+        self.first_sync()
+        actions, _ = self.queue("mark_read", {"key": "notif:9000000001", "seen": self.t_ms(9000000001)})
+        sent = []
+        stub = SimpleNamespace(engine=self.h.engine, actions=actions, emitter=SimpleNamespace(send=sent.append),
+                               snap=SimpleNamespace(request=lambda: None))
+        daemon_mod.Daemon.expire_waiting(stub)
+        self.assertEqual(sent, [], "still in time")
+        self.h.clock.advance(daemon_mod.ACTION_WINDOW_S)
+        daemon_mod.Daemon.expire_waiting(stub)
+        self.assertEqual([(m["ok"], m["error"]["code"]) for m in sent], [(False, "expired")])
+        self.assertEqual(self.hidden(), [], "shown again")
+        job = actions.get_nowait()
+        ran = []
+        job.fn = lambda: ran.append(1)
+        daemon_mod.Daemon.run_job(stub, job)
+        self.assertEqual((ran, len(sent)), ([], 1), "the worker never runs it, nor answers twice")
+
+    def test_shutdown_stops_writes_first(self):
+        import threading
+        from types import SimpleNamespace
+        worker = SimpleNamespace(join=lambda timeout: None, is_alive=lambda: True)
+        stub = SimpleNamespace(engine=self.h.engine, stop=threading.Event(),
+                               log=SimpleNamespace(info=lambda *a: None, handlers=[]))
+        daemon_mod.Daemon.shutdown(stub, worker)
+        self.assertTrue(self.h.engine.halt.is_set())
+
     def ci_run(self):
         self.h.set_data(lambda d: d["runs"]["pl0xuee/kvistcode"].update(
             workflow_runs=[run(7000000002, updated=iso(self.h.clock() - 600), number=41)]))
@@ -1021,7 +1144,7 @@ class QueuedActions(EngineTestCase):
         path = "/repos/pl0xuee/kvistcode/actions/runs/7000000002"
         serve(self.h, path, shown + 60000)  # re-run by someone else since
         actions, _ = self.queue("rerun_failed", dict(params, seen=shown))
-        _, fn, _ = actions.get_nowait()
+        fn = actions.get_nowait().fn
         n = len(self.h.transport.calls)
         with self.assertRaises(engine_mod.Changed):
             fn()
@@ -1084,7 +1207,7 @@ class QueuedActions(EngineTestCase):
     def test_queued_job_is_bound_to_the_account_at_queue_time(self):
         self.first_sync()
         actions, _ = self.queue("mark_all_read", self.ALL)
-        _, fn, _ = actions.get_nowait()
+        fn = actions.get_nowait().fn
         self.switch_unverified()
         n = len(self.h.transport.calls)
         with self.assertRaises(httpclient.AccountChanged):

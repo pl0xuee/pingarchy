@@ -7,6 +7,7 @@ NDJSON over stdin/stdout (docs/PROTOCOL.md). Threads:
   main      reads stdin commands (exits on EOF / SIGTERM)
   worker    scheduler: runs due sources, emits notify events
   actions   network write actions (mark read, re-run, ...) so they never wait for a sync
+  action-reaper  answers queued write actions whose time ran out (unsent)
   snapshot  debounced snapshot writer (≤ 1 per 250 ms, identical snapshots skipped)
 """
 
@@ -31,7 +32,7 @@ import time  # noqa: E402
 
 from backend import fsutil, logsetup, notifier  # noqa: E402
 from backend.auth import Auth  # noqa: E402
-from backend.engine import Engine  # noqa: E402
+from backend.engine import EXPIRED_MSG, Engine  # noqa: E402
 from backend.httpclient import ApiError, GitHubClient, RateLimited, UrllibTransport  # noqa: E402
 from backend.protocol import (  # noqa: E402
     MAX_LINE,
@@ -56,6 +57,13 @@ ACCOUNT_ACTIONS = REMOTE  # GitHub write actions, each bound to the verified acc
 # Item actions that only change local state, still bound to the account
 LOCAL_ACCOUNT_ACTIONS = frozenset({"dismiss", "snooze", "mark_activity_seen"})
 ACCOUNT_MSG = "This action was for a different or not yet verified GitHub account; nothing was changed"
+# A queued GitHub write must start within its window of being received, or
+# it is not sent at all (code "expired"): each write checks this right before
+# it is sent, and a job still waiting in the queue is answered at its
+# deadline. The shell waits longer than window + one request (docs/PROTOCOL.md),
+# so it always gets the final answer and nothing is sent after it gave up.
+ACTION_WINDOW_S = 20.0
+MARK_ALL_WINDOW_S = 600.0
 
 
 def install_excepthook(log) -> None:
@@ -75,6 +83,25 @@ def install_excepthook(log) -> None:
 def state_dir() -> str:
     xdg = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
     return os.path.join(os.path.abspath(xdg), "pingarchy")
+
+
+class Job:
+    """A queued write action. Exactly one of the action worker (to run it)
+    and the reaper (to expire it, still unsent) claims it."""
+
+    __slots__ = ("rid", "fn", "data", "deadline", "undo", "state", "lock")
+
+    def __init__(self, rid, fn, data, deadline, undo=None):
+        self.rid, self.fn, self.data, self.deadline, self.undo = rid, fn, data, deadline, undo
+        self.state = "queued"
+        self.lock = threading.Lock()
+
+    def claim(self, state: str) -> bool:
+        with self.lock:
+            if self.state != "queued":
+                return False
+            self.state = state
+            return True
 
 
 class Snapshotter(threading.Thread):
@@ -229,19 +256,44 @@ class Daemon:
                 job = self.actions.get(timeout=1.0)
             except queue.Empty:
                 continue
-            rid, fn, data = job
+            self.run_job(job)
+
+    def run_job(self, job: Job) -> None:
+        if not job.claim("running"):
+            return  # expired while it waited: answered already
+        rid, fn, data = job.rid, job.fn, job.data
+        try:
+            fn()
+            self.emitter.send(reply_ok(rid, data))
+        except RateLimited as e:
+            reset = time.strftime("%H:%M", time.localtime(e.until))
+            self.emitter.send(reply_err(rid, "rate_limited", f"GitHub API rate limit reached; resets at {reset}"))
+        except ApiError as e:
+            self.emitter.send(reply_err(rid, e.code, str(e)))
+        except Exception as e:
+            self.log.exception("action failed")
+            self.emitter.send(reply_err(rid, "internal", type(e).__name__))
+        self.snap.request()
+
+    def action_reaper(self) -> None:
+        while not self.stop.wait(1.0):
             try:
-                fn()
-                self.emitter.send(reply_ok(rid, data))
-            except RateLimited as e:
-                reset = time.strftime("%H:%M", time.localtime(e.until))
-                self.emitter.send(reply_err(rid, "rate_limited", f"GitHub API rate limit reached; resets at {reset}"))
-            except ApiError as e:
-                self.emitter.send(reply_err(rid, e.code, str(e)))
-            except Exception as e:
-                self.log.exception("action failed")
-                self.emitter.send(reply_err(rid, "internal", type(e).__name__))
-            self.snap.request()
+                self.expire_waiting()
+            except Exception:
+                self.log.exception("action reaper failed")
+
+    def expire_waiting(self) -> None:
+        """Answer queued jobs whose deadline passed while they waited behind
+        another one (a long Mark all read): nothing of theirs is sent."""
+        now = self.engine.clock()
+        with self.actions.mutex:
+            jobs = list(self.actions.queue)
+        for job in jobs:
+            if now >= job.deadline and job.claim("expired"):
+                if job.undo:
+                    job.undo()
+                self.emitter.send(reply_err(job.rid, "expired", EXPIRED_MSG))
+                self.snap.request()
 
     # ------------------------------------------------------------ commands
 
@@ -326,6 +378,8 @@ class Daemon:
         too: a stale panel entry or notification is refused (not_found).
         """
         e = self.engine
+        deadline = e.clock() + (MARK_ALL_WINDOW_S if cmd == "mark_all_read" else ACTION_WINDOW_S)
+        undo = None
         tid = e.thread_id_of(p["key"]) if cmd in ("mark_read", "mute_thread") else 0
         changed = CommandError("changed", "That has new activity since you saw it, so nothing was changed")
         if cmd == "mute_thread" and not tid:
@@ -356,15 +410,18 @@ class Daemon:
                 seen = p["seen"]
                 data = {}
 
+                def undo():
+                    e.local_unhide([key], before)
+
                 def fn():
                     try:
                         if cmd == "mute_thread":
                             # muted; marked read too unless it changed meanwhile
-                            data["markedRead"] = e.remote_mute(tid, account, seen, before)
+                            data["markedRead"] = e.remote_mute(tid, account, seen, before, deadline)
                         else:
-                            e.remote_mark_read(tid, account, seen)
+                            e.remote_mark_read(tid, account, seen, deadline)
                     except Exception:
-                        e.local_unhide([key], before)
+                        undo()
                         raise
             elif cmd == "mark_all_read":
                 # Exactly the threads the user confirmed, each only if it has
@@ -385,12 +442,12 @@ class Daemon:
                 for k in keys:
                     e.local_mark_read(k)
                 # filled in by the job: each thread is checked on GitHub again
-                data = {"marked": 0, "skipped": len(skipped), "skippedKeys": skipped}
+                data = {"marked": 0, "skipped": len(skipped), "skippedKeys": skipped, "expired": 0}
                 if not threads:
                     self.emitter.send(reply_ok(rid, data))
                     return
-                fn = lambda: e.remote_mark_threads(threads, account, before, data)  # noqa: E731
-                self.actions.put((rid, fn, data))
+                fn = lambda: e.remote_mark_threads(threads, account, before, data, deadline)  # noqa: E731
+                self.actions.put(Job(rid, fn, data, deadline, lambda: e.local_unhide(keys, before)))
                 return
             else:
                 approve = cmd == "approve_run"
@@ -401,9 +458,9 @@ class Daemon:
                     raise changed
                 run_id, seen = p["runId"], p["seen"]
                 data = {}
-                fn = (lambda: e.remote_approve(repo, run_id, account, seen)) if approve else (
-                    lambda: e.remote_rerun(repo, run_id, account, seen))
-        self.actions.put((rid, fn, data))
+                fn = (lambda: e.remote_approve(repo, run_id, account, seen, deadline)) if approve else (
+                    lambda: e.remote_rerun(repo, run_id, account, seen, deadline))
+        self.actions.put(Job(rid, fn, data, deadline, undo))
 
     def read_loop(self) -> None:
         stdin = sys.stdin.buffer
@@ -435,6 +492,7 @@ class Daemon:
         self.log.info("pingarchy %s starting (schema %d, pid %d)", VERSION, SCHEMA_VERSION, os.getpid())
         self.snap.start()
         threading.Thread(target=self.action_worker, name="actions", daemon=True).start()
+        threading.Thread(target=self.action_reaper, name="action-reaper", daemon=True).start()
         worker = threading.Thread(target=self.worker, name="worker", daemon=True)
         worker.start()
         if self.lockout:
@@ -450,6 +508,7 @@ class Daemon:
         return 0
 
     def shutdown(self, worker) -> None:
+        self.engine.halt.set()  # no write starts once the shell is gone
         self.stop.set()
         self.engine.wake.set()
         worker.join(timeout=2.0)

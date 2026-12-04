@@ -58,6 +58,14 @@ class Changed(ApiError):
     """The thread or run changed on GitHub after the version the user saw."""
     code = "changed"
 
+
+class Expired(ApiError):
+    """A queued write whose time ran out before it could be sent."""
+    code = "expired"
+
+
+EXPIRED_MSG = "That took too long to send, so nothing was changed"
+
 SOURCE_ORDER = ("prs", "repos", "notifications", "ci", "followers", "sponsors", "release")
 BASE_INTERVAL = {"prs": 180, "repos": 600, "ci": 180, "sponsors": 900, "followers": 1800, "release": 6 * 3600}
 # Newest published Pingarchy release, for the in-panel update prompt.
@@ -172,6 +180,8 @@ class Engine:
         self.log = logsetup.get()
         self.lock = threading.RLock()
         self.wake = threading.Event()
+        # Set when the backend stops: no write starts after that.
+        self.halt = threading.Event()
 
         self.cfg = normalize({})
         self._derive_cfg()
@@ -1610,42 +1620,69 @@ class Engine:
     # conditional write for these, so the check and the write are two calls
     # made back to back.
 
-    def _unchanged(self, url: str, seen: int, account: str) -> bool:
+    def _unchanged(self, url: str, seen: int, account: str, deadline: float) -> bool:
+        if self._out_of_time(deadline):
+            raise Expired(EXPIRED_MSG)
         res = self.client.request("GET", url, account=account)
         d = res.data if isinstance(res.data, dict) else {}
         updated = parse_iso_ms(d.get("updated_at"))
         return 0 < updated <= seen
 
-    def _check_unchanged(self, url: str, seen: int, account: str) -> None:
-        if not self._unchanged(url, seen, account):
+    def _check_unchanged(self, url: str, seen: int, account: str, deadline: float) -> None:
+        if not self._unchanged(url, seen, account, deadline):
             raise Changed("That has new activity since you saw it, so nothing was changed")
 
-    def remote_mark_read(self, thread_id: int, account: str, seen: int) -> None:
-        url = f"{API}/notifications/threads/{thread_id}"
-        self._check_unchanged(url, seen, account)
-        self.client.request("PATCH", url, account=account)
+    # Each queued write has a deadline (the daemon's window). No request of
+    # the job, read or write, starts after it: the job answers within the
+    # window plus one request, well inside how long the UI waits, so nothing
+    # reaches GitHub after the UI could have stopped waiting.
 
-    def remote_mark_threads(self, threads, account: str, before: dict, result: dict) -> None:
+    def _out_of_time(self, deadline: float) -> bool:
+        return self.halt.is_set() or self.clock() >= deadline
+
+    def _write(self, method: str, url: str, account: str, deadline: float, body=None):
+        if self._out_of_time(deadline):
+            raise Expired(EXPIRED_MSG)
+        return self.client.request(method, url, body, account=account)
+
+    def remote_mark_read(self, thread_id: int, account: str, seen: int, deadline: float) -> None:
+        url = f"{API}/notifications/threads/{thread_id}"
+        self._check_unchanged(url, seen, account, deadline)
+        self._write("PATCH", url, account, deadline)
+
+    def remote_mark_threads(self, threads, account: str, before: dict, result: dict, deadline: float) -> None:
         """Mark exactly these (thread id, seen) threads read, one PATCH each,
         each only if GitHub's copy has not changed since `seen` (checked just
         before). There is no account-wide PUT /notifications: that would
         also mark threads the user never saw (filtered, hidden, or newer than
         the confirmation). A thread that changed is left unread and shown
         again (`result["skippedKeys"]`); on a failure, so are the threads
-        not yet marked."""
+        not yet marked. Threads not reached by `deadline` are left unread
+        and shown again too (`result["expired"]`)."""
         done = 0
         try:
             for tid, seen in threads:
                 url = f"{API}/notifications/threads/{tid}"
-                if self._unchanged(url, seen, account):
-                    self.client.request("PATCH", url, account=account)
+                key = f"notif:{tid}"
+                try:
+                    unchanged = self._unchanged(url, seen, account, deadline)
+                    if unchanged:
+                        self._write("PATCH", url, account, deadline)
+                except Expired:
+                    break
+                if unchanged:
                     result["marked"] += 1
                 else:
-                    key = f"notif:{tid}"
                     self.local_unhide([key], before)
                     result["skipped"] += 1
                     result["skippedKeys"].append(key)
                 done += 1
+            rest = [f"notif:{t}" for t, _ in threads[done:]]
+            if rest:
+                self.local_unhide(rest, before)
+                result["expired"] = len(rest)
+                result["skippedKeys"].extend(rest)
+            done = len(threads)
         except Exception:
             self.local_unhide([f"notif:{t}" for t, _ in threads[done:]], before)
             raise
@@ -1653,18 +1690,18 @@ class Engine:
             self.src["notifications"].forced = True
             self.wake.set()
 
-    def remote_mute(self, thread_id: int, account: str, seen: int, before: dict) -> bool:
+    def remote_mute(self, thread_id: int, account: str, seen: int, before: dict, deadline: float) -> bool:
         """Mute the thread on GitHub, then mark it read. Both writes check
         GitHub's copy right before they are sent: if the thread changed
         before the mute, nothing is sent (Changed); if it changes while the
-        mute is sent, it stays muted but is left unread and shown again.
-        Returns whether it was marked read."""
+        mute is sent (or time runs out), it stays muted but is left unread
+        and shown again. Returns whether it was marked read."""
         url = f"{API}/notifications/threads/{thread_id}"
-        self._check_unchanged(url, seen, account)
-        self.client.request("PUT", f"{url}/subscription", {"ignored": True}, account=account)
+        self._check_unchanged(url, seen, account, deadline)
+        self._write("PUT", f"{url}/subscription", account, deadline, {"ignored": True})
         try:
-            if self._unchanged(url, seen, account):
-                self.client.request("PATCH", url, account=account)
+            if self._unchanged(url, seen, account, deadline):
+                self._write("PATCH", url, account, deadline)
                 return True
         except ApiError as e:
             # muted already; only the mark read failed: leave it unread
@@ -1674,14 +1711,14 @@ class Engine:
         self.wake.set()
         return False
 
-    def remote_rerun(self, repo: str, run_id: int, account: str, seen: int) -> None:
-        self._check_unchanged(f"{API}/repos/{repo}/actions/runs/{run_id}", seen, account)
-        self.client.request("POST", f"{API}/repos/{repo}/actions/runs/{run_id}/rerun-failed-jobs", account=account)
+    def remote_rerun(self, repo: str, run_id: int, account: str, seen: int, deadline: float) -> None:
+        self._check_unchanged(f"{API}/repos/{repo}/actions/runs/{run_id}", seen, account, deadline)
+        self._write("POST", f"{API}/repos/{repo}/actions/runs/{run_id}/rerun-failed-jobs", account, deadline)
         self._poll_repo_soon(repo)
 
-    def remote_approve(self, repo: str, run_id: int, account: str, seen: int) -> None:
-        self._check_unchanged(f"{API}/repos/{repo}/actions/runs/{run_id}", seen, account)
-        self.client.request("POST", f"{API}/repos/{repo}/actions/runs/{run_id}/approve", account=account)
+    def remote_approve(self, repo: str, run_id: int, account: str, seen: int, deadline: float) -> None:
+        self._check_unchanged(f"{API}/repos/{repo}/actions/runs/{run_id}", seen, account, deadline)
+        self._write("POST", f"{API}/repos/{repo}/actions/runs/{run_id}/approve", account, deadline)
         self._poll_repo_soon(repo)
 
     def _poll_repo_soon(self, repo: str) -> None:

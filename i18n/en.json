@@ -64,6 +64,8 @@
   "error.generic": "Something went wrong",
   "error.accountChanged": "That was for a different GitHub account. Nothing was changed.",
   "error.changed": "That has new activity since you saw it, so nothing was changed",
+  "error.expired": "That took too long to send, so nothing was changed",
+  "error.noAnswerYet": "No answer from the backend yet. Pingarchy will tell you if it goes through.",
   "error.signInFirst": "Sign in to GitHub first. Nothing was changed.",
   "error.timeout": "The backend did not answer in time",
   "footer.api": "API %1/%2",
@@ -361,6 +363,10 @@
   "toast.someChanged": {
     "one": "%1 had new activity and stayed unread",
     "other": "%1 had new activity and stayed unread"
+  },
+  "toast.someExpired": {
+    "one": "Took too long: %1 stayed unread",
+    "other": "Took too long: %1 stayed unread"
   },
   "toast.approved": "Workflow run approved",
   "toast.markedRead": "Marked as read",

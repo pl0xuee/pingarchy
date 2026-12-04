@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.10 (2026-12-04)
+
+- GitHub actions have a deadline. Re-run, Approve, Mark read and Mute are sent within 20 seconds of when you trigger them, or not at all: one still waiting after that (for example behind a long Mark all read) is cancelled unsent, and the item is shown again. Mark all read gets 10 minutes, and threads it didn't reach in time stay unread, with a toast saying how many.
+- The panel always hears how an action ended. It waits longer than the backend's deadline, so it can no longer report a timeout and then have the action go through anyway. If the backend is ever stuck, the panel says there is no answer yet, and reports the real result when it arrives instead of dropping it.
+- Nothing more is sent to GitHub once the backend is stopping.
+
 ## 0.1.9 (2026-12-04)
 
 - **Mute** says what it does: its confirmation now reads "Mute … on GitHub and mark it read?". GitHub's copy of the thread is checked again right before it is marked read, not only before the mute. If new activity arrived while the mute was being sent, the thread stays muted but unread, shows up again, and a toast says so.

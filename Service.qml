@@ -31,6 +31,16 @@ Item {
   property real backendStartedAt: 0
   property int _seq: 0
   property var _pending: ({})
+  // Write actions whose wait ran out: their answer is still applied when it
+  // comes (an approval that went through is reported, not dropped).
+  property var _late: ({})
+  readonly property var _writeCmds: ["mark_read", "mark_all_read", "mute_thread", "rerun_failed", "approve_run"]
+  // How long the panel waits for a write. The backend starts a queued write
+  // within 20 s (Mark all read: 10 min) or answers "expired" unsent, and one
+  // request takes at most 2 min, so its final answer always comes first
+  // (docs/PROTOCOL.md).
+  readonly property int writeWaitMs: 180000
+  readonly property int markAllWaitMs: 900000
 
   // -------------------------------------------------------------- state
   property var snapshot: null
@@ -117,6 +127,8 @@ Item {
   function _actionFailed(error) {
     var code = error && error.code
     if (code === "changed") actionError = strings.t("error.changed", "That has new activity since you saw it, so nothing was changed")
+    else if (code === "expired") actionError = strings.t("error.expired", "That took too long to send, so nothing was changed")
+    else if (code === "timeout") actionError = strings.t("error.noAnswerYet", "No answer from the backend yet. Pingarchy will tell you if it goes through.")
     else if (code === "account_changed") actionError = strings.t("error.accountChanged", "That was for a different GitHub account. Nothing was changed.")
     else actionError = Model.plain(error && error.message ? error.message : strings.t("error.generic", "Something went wrong"), 160)
     actionErrorTimer.restart()
@@ -139,7 +151,7 @@ Item {
     _seq += 1
     var id = "q" + _seq
     var next = Object.assign({}, _pending)
-    next[id] = { cb: callback || null, deadline: Date.now() + (timeoutMs || 15000) }
+    next[id] = { cb: callback || null, deadline: Date.now() + (timeoutMs || 15000), write: _writeCmds.indexOf(cmd) !== -1 }
     _pending = next
     backend.write(JSON.stringify({ id: id, cmd: cmd, params: params || {} }) + "\n")
     return id
@@ -147,16 +159,39 @@ Item {
 
   function _resolve(id, ok, data, error) {
     var entry = _pending[id]
-    if (!entry) return
+    if (!entry) { _resolveLate(id, ok, data, error); return }
     var next = Object.assign({}, _pending)
     delete next[id]
     _pending = next
+    if (entry.write && error && error.code === "timeout") {
+      const late = Object.assign({}, _late)
+      late[id] = { cb: entry.cb, until: Date.now() + 1800000 }
+      _late = late
+    }
     if (entry.cb) {
       try { entry.cb(ok, data, error) } catch (e) { console.warn("pingarchy: callback failed", e) }
     }
   }
 
+  function _resolveLate(id, ok, data, error) {
+    var entry = _late[id]
+    if (!entry) return
+    var next = Object.assign({}, _late)
+    delete next[id]
+    _late = next
+    if (entry.cb) {
+      try { entry.cb(ok, data, error) } catch (e) { console.warn("pingarchy: callback failed", e) }
+    }
+  }
+
+  function _pruneLate() {
+    var t = Date.now(), next = {}, n = 0
+    for (const id of Object.keys(_late)) if (_late[id].until > t) { next[id] = _late[id]; n++ }
+    if (n !== Object.keys(_late).length) _late = next
+  }
+
   function _failAllPending(message) {
+    _late = ({})  // that backend is gone: no answer will come
     var ids = Object.keys(_pending)
     for (var i = 0; i < ids.length; i++) _resolve(ids[i], false, null, { code: "backend_down", message: message })
   }
@@ -164,8 +199,9 @@ Item {
   Timer {
     interval: 1000
     repeat: true
-    running: Object.keys(root._pending).length > 0
+    running: Object.keys(root._pending).length > 0 || Object.keys(root._late).length > 0
     onTriggered: {
+      root._pruneLate()
       var t = Date.now()
       var ids = Object.keys(root._pending)
       for (var i = 0; i < ids.length; i++) {
@@ -337,7 +373,7 @@ Item {
     request("mark_read", { key: item.key, seen: _seenOf(item, seen), account: acct }, function(ok, data, error) {
       if (!ok) { _unhide(item.key); _actionFailed(error) }
       else if (!quietly) showToast(strings.t("toast.markedRead", "Marked as read"))
-    }, 30000)
+    }, writeWaitMs)
   }
 
   // The unread notification threads on screen, as the user sees them now:
@@ -369,11 +405,14 @@ Item {
       var skippedKeys = data && Array.isArray(data.skippedKeys) ? data.skippedKeys : []
       for (const k of skippedKeys) _unhide(k)  // left unread: show them again now
       var skipped = data ? (data.skipped | 0) : 0
-      if (skipped > 0) {
-        refresh(true)
+      var expired = data ? (data.expired | 0) : 0
+      if (skipped > 0 || expired > 0) refresh(true)
+      if (expired > 0)
+        showToast(Model.fmt(strings.tn("toast.someExpired", expired, "Took too long: %1 stayed unread"), expired))
+      else if (skipped > 0)
         showToast(Model.fmt(strings.tn("toast.someChanged", skipped, "%1 had new activity and stayed unread"), skipped))
-      } else showToast(strings.t("toast.allRead", "All caught up"))
-    }, 900000)  // up to 200 calls, one after another
+      else showToast(strings.t("toast.allRead", "All caught up"))
+    }, markAllWaitMs)  // up to 200 threads, one after another
   }
 
   function muteThread(item, account) {
@@ -389,7 +428,7 @@ Item {
         refresh(true)
         showToast(strings.t("toast.mutedUnread", "Muted on GitHub. It had new activity, so it stayed unread"))
       } else showToast(strings.t("toast.threadMuted", "Muted on GitHub and marked read"))
-    }, 30000)
+    }, writeWaitMs)
   }
 
   function snooze(item, minutes, account) {
@@ -427,7 +466,7 @@ Item {
     request("rerun_failed", { repo: item.repo, runId: item.runId, seen: _seenOf(item), account: acct }, function(ok, data, error) {
       if (!ok) _actionFailed(error)
       else showToast(strings.t("toast.rerun", "Re-running failed jobs"))
-    }, 30000)
+    }, writeWaitMs)
   }
 
   function approve(item, account) {
@@ -437,7 +476,7 @@ Item {
     request("approve_run", { repo: item.repo, runId: item.runId, seen: _seenOf(item), account: acct }, function(ok, data, error) {
       if (!ok) _actionFailed(error)
       else { _hide(item.key); showToast(strings.t("toast.approved", "Workflow run approved")) }
-    }, 30000)
+    }, writeWaitMs)
   }
 
   function diagnostics(callback) { request("diagnostics", {}, callback, 15000) }

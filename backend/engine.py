@@ -17,6 +17,7 @@ from . import logsetup
 from .config import normalize
 from .httpclient import (
     API,
+    AccountChanged,
     ApiError,
     AuthFailed,
     Forbidden,
@@ -1621,7 +1622,7 @@ class Engine:
     # made back to back.
 
     def _unchanged(self, url: str, seen: int, account: str, deadline: float) -> bool:
-        res = self.client.request("GET", url, account=account, guard=self._time_guard(deadline))
+        res = self.client.request("GET", url, account=account, guard=self._send_guard(deadline, account))
         d = res.data if isinstance(res.data, dict) else {}
         updated = parse_iso_ms(d.get("updated_at"))
         return 0 < updated <= seen
@@ -1631,20 +1632,24 @@ class Engine:
             raise Changed("That has new activity since you saw it, so nothing was changed")
 
     # Each queued write has a deadline (the daemon's window). Nothing of the
-    # job, read or write, is sent after it, nor once the backend is stopping:
-    # the client calls the guard right before every send, including a re-send
-    # after a 401. So the job answers within the window plus one request,
-    # well inside how long the UI waits, and nothing reaches GitHub after the
-    # UI could have stopped waiting.
+    # job, read or write, is sent after it, nor once the backend is stopping,
+    # nor unless the account it was made for is still the verified one: the
+    # client calls this guard at the last moment of every send (after the
+    # token read, and again once connected), re-sends after a 401 included.
+    # So the job answers within the window plus one request, well inside how
+    # long the UI waits, and nothing reaches GitHub after the UI could have
+    # stopped waiting.
 
-    def _time_guard(self, deadline: float):
+    def _send_guard(self, deadline: float, account: str):
         def guard() -> None:
+            if self.verified_account() != account:
+                raise AccountChanged("the GitHub account changed; the action was not sent")
             if self.halt.is_set() or self.clock() >= deadline:
                 raise Expired(EXPIRED_MSG)
         return guard
 
     def _write(self, method: str, url: str, account: str, deadline: float, body=None):
-        return self.client.request(method, url, body, account=account, guard=self._time_guard(deadline))
+        return self.client.request(method, url, body, account=account, guard=self._send_guard(deadline, account))
 
     def remote_mark_read(self, thread_id: int, account: str, seen: int, deadline: float) -> None:
         url = f"{API}/notifications/threads/{thread_id}"

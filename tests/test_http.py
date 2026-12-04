@@ -82,7 +82,7 @@ class ConditionalTests(unittest.TestCase):
         c, t, auth, *_ = make(routes)
         c.get(API + "/notifications?all=false")
         h = t.calls[0]["headers"]
-        self.assertEqual(h["User-Agent"], "pingarchy/0.1.12")
+        self.assertEqual(h["User-Agent"], "pingarchy/0.1.13")
         self.assertEqual(h["Accept"], "application/vnd.github+json")
         self.assertEqual(h["X-GitHub-Api-Version"], "2022-11-28")
         self.assertEqual(h["Authorization"], "Bearer " + support.TOKEN)
@@ -250,6 +250,36 @@ class AuthTests(unittest.TestCase):
             finally:
                 httpclient._conn_local.guard = None
             self.assertEqual(bool(sock.sent), expect_bytes)
+
+    def connecting(self, t, during):
+        """Runs `during` while the transport is connecting, then asks the
+        connection-level check exactly as the real connection would before
+        its first byte. A refused check means nothing is sent."""
+        real = t.request
+
+        def request(*a, **k):
+            during()
+            httpclient._conn_local.guard()
+            return real(*a, **k)
+        t.request = request
+
+    def test_a_bound_write_is_not_sent_if_the_token_changes_while_connecting(self):
+        from backend.auth import fingerprint_of
+        path = "/repos/o/r/actions/runs/1/approve"
+        c, t, auth, *_ = make([route([{"status": 201, "headers": {}, "json": None}], path=path, method="POST")])
+        account = fingerprint_of(auth.token())
+        self.connecting(t, lambda: setattr(auth, "_token", "ghp_secondTOKENbbbbbbbbbbbbbbbbbb"))
+        with self.assertRaises(httpclient.AccountChanged):
+            c.request("POST", API + path, account=account)
+        self.assertEqual(t.calls, [])
+
+    def test_a_write_is_not_sent_if_the_rate_limit_hits_while_connecting(self):
+        path = "/repos/o/r/actions/runs/1/approve"
+        c, t, _a, _s, clock = make([route([{"status": 201, "headers": {}, "json": None}], path=path, method="POST")])
+        self.connecting(t, lambda: c._block(clock() + 60))
+        with self.assertRaises(RateLimited):
+            c.request("POST", API + path)
+        self.assertEqual(t.calls, [])
 
     def test_a_write_follows_no_redirect(self):
         import urllib.request

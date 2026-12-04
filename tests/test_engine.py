@@ -574,7 +574,7 @@ class StatesAndCommands(EngineTestCase):
         self.first_sync()
         d = self.h.engine.diagnostics()
         self.assertNotIn(support.TOKEN, repr(d))
-        self.assertEqual(d["version"], "0.1.12")
+        self.assertEqual(d["version"], "0.1.13")
         self.assertIn("notifications", d["sources"])
 
 
@@ -1100,16 +1100,37 @@ class QueuedActions(EngineTestCase):
         real = auth.token
         reads = []
 
-        def token():  # the second read (for the PATCH) waits past the window
-            reads.append(1)
-            if len(reads) == 2:
+        n = len(self.h.transport.calls)
+
+        def token():  # the first read for the PATCH (the GET is out) waits past the window
+            if len(self.h.transport.calls) > n and not reads:
+                reads.append(1)
                 self.h.clock.advance(daemon_mod.ACTION_WINDOW_S)
             return real()
         auth.token = token
-        n = len(self.h.transport.calls)
         with self.assertRaises(engine_mod.Expired):
             fn()
         self.assertEqual([c["method"] for c in self.h.transport.calls[n:]], ["GET"], "the PATCH never left")
+
+    def test_a_write_is_not_sent_if_another_account_is_verified_while_connecting(self):
+        self.first_sync()
+        self.accept_patches()
+        serve_thread(self.h, 9000000001)
+        actions, _ = self.queue("mark_read", {"key": "notif:9000000001", "seen": self.t_ms(9000000001)})
+        fn = actions.get_nowait().fn
+        transport = self.h.transport
+        real = transport.request
+
+        def request(method, *a, **k):  # the PATCH connects; meanwhile another account is verified
+            if method == "PATCH":
+                self.h.engine.verified_fp = "f" * 16
+                httpclient._conn_local.guard()
+            return real(method, *a, **k)
+        transport.request = request
+        n = len(transport.calls)
+        with self.assertRaises(httpclient.AccountChanged):
+            fn()
+        self.assertEqual(self.writes_after(n), [], "the PATCH never left")
 
     def test_writes_stop_when_the_backend_stops(self):
         self.first_sync()

@@ -449,12 +449,25 @@ class GitHubClient:
         if body is not None:
             headers["Content-Type"] = "application/json"
         headers.update(extra_headers)
-        if guard is not None:
-            # After everything that can wait (the token read above): it may
-            # refuse (raise), on every send and re-send. The connection asks
-            # it again once connected, right before writing the request.
-            guard()
-        _conn_local.guard = guard  # asked again once connected (_TrackedHTTPSConnection)
+
+        def last_check() -> None:
+            # Everything that decides whether this request may go out, asked
+            # again at the last moment: here, after everything that can wait
+            # (the token read above), and once connected, right before the
+            # first byte is written (_TrackedHTTPSConnection). Each raises to
+            # stop it, on every send and re-send.
+            if account is not None and self.auth.token() != token:
+                # the token was swapped meanwhile (another account, maybe
+                # verified already): not sent with the old one
+                raise AccountChanged("the GitHub account changed; the action was not sent")
+            blocked = self.blocked()
+            if blocked:
+                raise RateLimited("GitHub API rate limit reached", blocked)
+            if guard is not None:
+                guard()  # the caller's: deadline, shutdown, verified account
+
+        last_check()
+        _conn_local.guard = last_check
         try:
             return self.transport.request(method, url, headers, body, TIMEOUT)
         except ApiError:

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.13 (2026-12-04)
+
+- A GitHub action is never sent with a token for another account. Right before the first byte goes out, once the connection is set up, Pingarchy checks again that the token it is about to send is still the current one and still belongs to the account the action was made for. If `gh` switched accounts, or a different account was verified while the connection was being made, the action is cancelled unsent (account changed) instead of going out with the old token.
+- The same last check also stops a request if GitHub's rate limit kicked in while it was connecting, instead of sending it anyway.
+
 ## 0.1.12 (2026-12-04)
 
 - An action's deadline and the shutdown check now run at the last moment before each send. That is after the token has been read, so a write that waited on a token reload stops there instead of going out late. It runs again inside the connection once DNS, TCP and TLS are done, right before the first byte of the request is written.

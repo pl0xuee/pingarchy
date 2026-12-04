@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.11 (2026-12-04)
+
+- An action's deadline is checked before every send to GitHub, not only the first. If GitHub answers a write with 401, Pingarchy re-reads the token and may send it once more. That second send now also stops if the deadline has passed or the backend is stopping. The same applies to the other re-send (a 304 answered without a cached copy).
+- A write to GitHub (re-run, approve, mark read, mute) never follows a redirect. It is sent once, to the URL it was made for, and a redirect fails it instead of being replayed somewhere else.
+
 ## 0.1.10 (2026-12-04)
 
 - GitHub actions have a deadline. Re-run, Approve, Mark read and Mute are sent within 20 seconds of when you trigger them, or not at all: one still waiting after that (for example behind a long Mark all read) is cancelled unsent, and the item is shown again. Mark all read gets 10 minutes, and threads it didn't reach in time stay unread, with a toast saying how many.

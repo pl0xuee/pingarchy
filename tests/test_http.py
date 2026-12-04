@@ -82,7 +82,7 @@ class ConditionalTests(unittest.TestCase):
         c, t, auth, *_ = make(routes)
         c.get(API + "/notifications?all=false")
         h = t.calls[0]["headers"]
-        self.assertEqual(h["User-Agent"], "pingarchy/0.1.10")
+        self.assertEqual(h["User-Agent"], "pingarchy/0.1.11")
         self.assertEqual(h["Accept"], "application/vnd.github+json")
         self.assertEqual(h["X-GitHub-Api-Version"], "2022-11-28")
         self.assertEqual(h["Authorization"], "Bearer " + support.TOKEN)
@@ -163,6 +163,48 @@ class AuthTests(unittest.TestCase):
         # the same rejected token is not picked up again
         auth.load()
         self.assertEqual(auth.state, "signed_out")
+
+    def guard_once(self):
+        """Lets the first send through and refuses every later one."""
+        sends = []
+
+        class Refused(Exception):
+            pass
+
+        def guard():
+            sends.append(1)
+            if len(sends) > 1:
+                raise Refused()
+        return guard, Refused
+
+    def test_a_write_is_not_resent_after_a_401_once_its_guard_refuses(self):
+        approve = API + "/repos/o/r/actions/runs/1/approve"
+        routes = [route([{"status": 401, "headers": {}, "json": {"message": "Bad credentials"}},
+                         {"status": 201, "headers": {}, "json": None}], path="/repos/o/r/actions/runs/1/approve",
+                        method="POST")]
+        c, t, *_ = make(routes)
+        guard, refused = self.guard_once()
+        with self.assertRaises(refused):
+            c.request("POST", approve, guard=guard)
+        self.assertEqual([x["method"] for x in t.calls], ["POST"], "sent once, not again after the 401")
+
+    def test_the_guard_runs_before_a_304_resend_too(self):
+        routes = [route([{"status": 304, "headers": {}}, support.ok([])])]
+        c, t, *_ = make(routes)
+        guard, refused = self.guard_once()
+        with self.assertRaises(refused):
+            c.request("GET", URL, conditional=True, guard=guard)
+        self.assertEqual(len(t.calls), 1)
+
+    def test_a_write_follows_no_redirect(self):
+        import urllib.request
+        h = httpclient._RefuseForeignRedirects()
+        new = API + "/repos/o/renamed/actions/runs/1/approve"
+        for method in ("POST", "PATCH", "PUT", "DELETE"):
+            req = urllib.request.Request(API + "/repos/o/r/actions/runs/1/approve", data=b"{}", method=method)
+            self.assertIsNone(h.redirect_request(req, None, 301, "Moved", {}, new), method)
+        get = urllib.request.Request(URL)
+        self.assertIsNotNone(h.redirect_request(get, None, 301, "Moved", {}, API + "/user/followers"))
 
     def test_no_token(self):
         auth = Auth(providers=[("gh", lambda: None), ("env", lambda: None)])

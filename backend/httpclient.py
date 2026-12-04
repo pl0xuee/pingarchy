@@ -4,7 +4,8 @@
 - Conditional requests (ETag / If-Modified-Since) persisted in http_cache;
   a 304 returns the cached body.
 - Rate limit, Retry-After, secondary limits, 401 re-read, offline detection.
-- Redirects to any host other than api.github.com are refused.
+- Redirects to any host other than api.github.com are refused; writes
+  follow no redirect at all.
 - 30 s timeouts, 5 MiB body cap.
 """
 
@@ -126,6 +127,11 @@ class _RefuseForeignRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if not is_api_url(newurl):
             raise TransportError("redirect", "refused redirect to a non-GitHub-API host")
+        if req.get_method() not in ("GET", "HEAD"):
+            # A write is sent once, to the URL it was made for: a redirect
+            # is not followed (urllib would replay a POST as a GET), it is
+            # returned as the 3xx response and fails the action.
+            return None
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -414,7 +420,9 @@ class GitHubClient:
 
     # ---------------------------------------------------------- core
 
-    def _send(self, method, url, body, extra_headers, account=None):
+    def _send(self, method, url, body, extra_headers, account=None, guard=None):
+        if guard is not None:
+            guard()  # may refuse (raise): runs before every send, re-sends included
         token = self.auth.token()
         if not token:
             raise NoToken("no GitHub token")
@@ -440,13 +448,16 @@ class GitHubClient:
             raise ApiError(f"network error: {type(e).__name__}") from None
 
     def request(self, method: str, url: str, json_body=None, conditional: bool = False,
-                defer_cache: bool = False, account: str | None = None) -> Response:
+                defer_cache: bool = False, account: str | None = None, guard=None) -> Response:
         """defer_cache: do not store a fresh 200 in http_cache; the caller
         commits it with commit_cache() once the whole multi-request fetch
         succeeded, so a later failure cannot leave a validator behind that
         answers 304 for data that was never stored.
         account: token fingerprint the request is bound to. If the token in
-        use is not that one, nothing is sent (AccountChanged)."""
+        use is not that one, nothing is sent (AccountChanged).
+        guard: called right before each time the request is sent, the first
+        time and any re-send (after a 401, or a 304 without validators); it
+        raises to stop the request there, so nothing more goes out."""
         if account is None:
             account = getattr(self._binding, "account", None)
         if not url.startswith("https://"):
@@ -473,7 +484,7 @@ class GitHubClient:
             else:
                 cached = None
 
-        res = self._send(method, url, body, extra, account)
+        res = self._send(method, url, body, extra, account, guard)
         if res.status == 401:
             self.log.info("401 from GitHub; re-reading token")
             before = self.auth.fingerprint()
@@ -483,7 +494,7 @@ class GitHubClient:
                 raise AuthFailed("GitHub rejected the token", 401)
             if self.auth.fingerprint() != before:
                 raise TokenChanged("the GitHub token changed", 401)
-            res = self._send(method, url, body, extra, account)
+            res = self._send(method, url, body, extra, account, guard)
             if res.status == 401:
                 self.auth.mark_rejected()
                 raise AuthFailed("GitHub rejected the token", 401)
@@ -504,7 +515,7 @@ class GitHubClient:
             if cached is None:
                 # 304 without our validators: retry unconditionally once
                 return self.request(method, url, json_body, conditional=False, defer_cache=defer_cache,
-                                    account=account)
+                                    account=account, guard=guard)
             raw = cached["body"]
             return Response(304, self._parse(raw), h, not_modified=True, body=raw)
         if 200 <= st < 300:

@@ -1621,9 +1621,7 @@ class Engine:
     # made back to back.
 
     def _unchanged(self, url: str, seen: int, account: str, deadline: float) -> bool:
-        if self._out_of_time(deadline):
-            raise Expired(EXPIRED_MSG)
-        res = self.client.request("GET", url, account=account)
+        res = self.client.request("GET", url, account=account, guard=self._time_guard(deadline))
         d = res.data if isinstance(res.data, dict) else {}
         updated = parse_iso_ms(d.get("updated_at"))
         return 0 < updated <= seen
@@ -1632,18 +1630,21 @@ class Engine:
         if not self._unchanged(url, seen, account, deadline):
             raise Changed("That has new activity since you saw it, so nothing was changed")
 
-    # Each queued write has a deadline (the daemon's window). No request of
-    # the job, read or write, starts after it: the job answers within the
-    # window plus one request, well inside how long the UI waits, so nothing
-    # reaches GitHub after the UI could have stopped waiting.
+    # Each queued write has a deadline (the daemon's window). Nothing of the
+    # job, read or write, is sent after it, nor once the backend is stopping:
+    # the client calls the guard right before every send, including a re-send
+    # after a 401. So the job answers within the window plus one request,
+    # well inside how long the UI waits, and nothing reaches GitHub after the
+    # UI could have stopped waiting.
 
-    def _out_of_time(self, deadline: float) -> bool:
-        return self.halt.is_set() or self.clock() >= deadline
+    def _time_guard(self, deadline: float):
+        def guard() -> None:
+            if self.halt.is_set() or self.clock() >= deadline:
+                raise Expired(EXPIRED_MSG)
+        return guard
 
     def _write(self, method: str, url: str, account: str, deadline: float, body=None):
-        if self._out_of_time(deadline):
-            raise Expired(EXPIRED_MSG)
-        return self.client.request(method, url, body, account=account)
+        return self.client.request(method, url, body, account=account, guard=self._time_guard(deadline))
 
     def remote_mark_read(self, thread_id: int, account: str, seen: int, deadline: float) -> None:
         url = f"{API}/notifications/threads/{thread_id}"

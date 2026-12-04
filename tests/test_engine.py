@@ -574,7 +574,7 @@ class StatesAndCommands(EngineTestCase):
         self.first_sync()
         d = self.h.engine.diagnostics()
         self.assertNotIn(support.TOKEN, repr(d))
-        self.assertEqual(d["version"], "0.1.10")
+        self.assertEqual(d["version"], "0.1.11")
         self.assertIn("notifications", d["sources"])
 
 
@@ -1062,6 +1062,33 @@ class QueuedActions(EngineTestCase):
         with self.assertRaises(engine_mod.Expired):
             fn()
         self.assertEqual(self.writes_after(n), [])
+
+    def test_an_approval_is_not_resent_after_a_401_once_its_time_is_up(self):
+        self.first_sync()
+        self.h.set_data(lambda d: d["runs"]["pl0xuee/kvistcode"].update(workflow_runs=[
+            run(7000000007, status="action_required", updated=iso(self.h.clock() - 60))]))
+        self.h.sync()
+        shown = self.h.engine.run_shown("pl0xuee/kvistcode", 7000000007, True)[1]
+        path = "/repos/pl0xuee/kvistcode/actions/runs/7000000007"
+        serve(self.h, path, shown)
+        self.h.transport.routes.insert(0, {"method": "POST", "path": path + "/approve", "responses": [
+            {"status": 401, "json": {"message": "Bad credentials"}}, {"status": 204, "json": None}]})
+        self.h.transport.counters.clear()
+        actions, _ = self.queue("approve_run", {"repo": "pl0xuee/kvistcode", "runId": 7000000007, "seen": shown})
+        fn = actions.get_nowait().fn
+        t = self.h.transport
+        real = t.request
+
+        def request(method, *a, **k):  # the 401 comes back after the window
+            res = real(method, *a, **k)
+            if method == "POST":
+                self.h.clock.advance(daemon_mod.ACTION_WINDOW_S)
+            return res
+        t.request = request
+        n = len(self.h.transport.calls)
+        with self.assertRaises(engine_mod.Expired):
+            fn()
+        self.assertEqual([c["method"] for c in self.h.transport.calls[n:]], ["GET", "POST"], "not sent again")
 
     def test_writes_stop_when_the_backend_stops(self):
         self.first_sync()

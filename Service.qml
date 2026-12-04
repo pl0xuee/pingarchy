@@ -36,8 +36,8 @@ Item {
   property var _late: ({})
   readonly property var _writeCmds: ["mark_read", "mark_all_read", "mute_thread", "rerun_failed", "approve_run"]
   // How long the panel waits for a write. The backend starts a queued write
-  // within 20 s (Mark all read: 10 min) or answers "expired" unsent, and one
-  // request takes at most 2 min, so its final answer always comes first
+  // within 20 s (Mark all read: 10 min) or answers "expired" unsent, and
+  // answers at most 70 s after that, so its final answer always comes first
   // (docs/PROTOCOL.md).
   readonly property int writeWaitMs: 180000
   readonly property int markAllWaitMs: 900000

@@ -214,7 +214,8 @@ def validate(cmd: str, params) -> dict:
                 "urgency": urgency,
                 "replacesId": _int(p, "replacesId", 0, 0xFFFFFFFF) if "replacesId" in p else 0,
                 "actions": _actions(p),
-                "account": _notify_account(p)}
+                "account": _notify_account(p),
+                "details": _bool(p, "details")}
     if cmd == "mark_activity_seen":
         if "at" in p:
             return {"at": _int(p, "at", 0, MAX_ID), "account": _account(p)}

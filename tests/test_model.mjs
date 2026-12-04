@@ -255,6 +255,32 @@ test("notificationContent names nothing unless details are on", () => {
   assert.ok(on.body.includes("Secret plan"))
 })
 
+test("redactNotification strips what details-off cards must not carry", () => {
+  const tr = { t: (k, fb) => fb, tn: (k, n, fb) => fb }
+  const item = { key: "notif:1", kind: "mention", group: "mention", repo: "acme/hidden", number: 4, title: "Secret plan",
+    actor: "mira", detail: "private", url: "https://github.com/acme/hidden/issues/4", updatedAt: 9, severity: "warn",
+    threadId: 1, runId: 0 }
+  const sys = { key: "system:signed_out", kind: "system", title: "Signed out of GitHub", detail: "signed_out" }
+  const data = { mode: "summary", details: true, account: "me", total: 2, counts: { mention: 1, system: 1 }, items: [item, sys, null] }
+  const r = M.redactNotification(data)
+  assert.equal(r.details, false)
+  assert.equal(r.account, "me")
+  jeq(r.counts, data.counts)
+  jeq(r.items[0], { key: "notif:1", kind: "mention", group: "mention", url: item.url, updatedAt: 9, severity: "warn" })
+  assert.equal(r.items[1], sys, "system notices keep their text")
+  jeq(r.items[2], {})
+  assert.ok(!JSON.stringify(r).includes("Secret") && !JSON.stringify(r).includes("mira"))
+  assert.equal(data.items[0].title, "Secret plan", "the original is not changed")
+  // already without details: returned as is
+  const plain = { mode: "single", details: false, items: [item] }
+  assert.equal(M.redactNotification(plain), plain)
+  jeq(M.redactNotification(undefined), {})
+  // and it words like a details-off card
+  const c = M.notificationContent(M.redactNotification({ mode: "single", details: true, items: [item] }), tr)
+  assert.equal(c.body, "Open Pingarchy to see it")
+  assert.equal(c.key, "notif:1")
+})
+
 test("sparkPoints spans the box", () => {
   jeq([...M.sparkPoints([1], 100, 20)], [])
   const p = M.sparkPoints([0, 5, 10], 100, 20)

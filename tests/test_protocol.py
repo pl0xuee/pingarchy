@@ -144,7 +144,7 @@ class NotifyTests(unittest.TestCase):
 
     def good(self, **over):
         p = {"headline": "widgets · Review requested", "body": "Fix the thing · alice",
-             "urgency": "normal", "glyph": "x", "account": "alice",
+             "urgency": "normal", "glyph": "x", "account": "alice", "details": False,
              "actions": [{"label": "Open", "argv": ["omarchy-shell", "pl0xuee.pingarchy", "openItem", "ab12cd34"]}]}
         p.update(over)
         return p
@@ -168,6 +168,15 @@ class NotifyTests(unittest.TestCase):
         self.assertEqual(self.code(p), "bad_params", "never shown unbound")
         for bad_account in (None, 7, "a b", "x" * 40, "-x"):
             self.assertEqual(self.code(self.good(account=bad_account)), "bad_params", bad_account)
+
+    def test_every_notification_says_whether_it_has_details(self):
+        self.assertIs(validate("notify", self.good())["details"], False)
+        self.assertIs(validate("notify", self.good(details=True))["details"], True)
+        p = self.good()
+        del p["details"]
+        self.assertEqual(self.code(p), "bad_params")
+        for v in (None, 1, "true", "no"):
+            self.assertEqual(self.code(self.good(details=v)), "bad_params", v)
 
     def test_item_keys_and_repos_cannot_reach_argv(self):
         for word in ("pr:acme/widgets#5:changes_requested", "acme/widgets", "notif:123", "a b", "", "x" * 65):

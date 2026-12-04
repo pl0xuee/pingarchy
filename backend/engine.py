@@ -164,6 +164,8 @@ def make_item(kind, key, repo="", number=0, title="", actor="", detail="", url="
     }
 
 
+DETAILS_MSG = "Notification details were turned off after this card was worded; it was not shown"
+
 # What a desktop card may carry by default: the kind (its wording), and the
 # key, url and version its buttons act on. The shell keeps those behind a
 # random token and never shows them. System items (signed out, missing scope)
@@ -1565,8 +1567,9 @@ class Engine:
         self.on_change()
 
     def cmd_snooze_all(self, minutes: int) -> dict:
-        self.snoozed_until = self.clock() + minutes * 60 if minutes else 0.0
-        self.store.kv_set("snoozed_until", self.snoozed_until)
+        with self.lock:  # desktop_refusal reads it under the lock
+            self.snoozed_until = self.clock() + minutes * 60 if minutes else 0.0
+            self.store.kv_set("snoozed_until", self.snoozed_until)
         self.wake.set()
         self.on_change()
         return {"snoozedUntil": int(self.snoozed_until * 1000)}
@@ -1627,6 +1630,25 @@ class Engine:
         account has not been checked yet)."""
         fp = self.auth.fingerprint()
         return fp if fp and fp == self.verified_fp else ""
+
+    def desktop_refusal(self, urgent: bool, details: bool) -> tuple[str, str] | None:
+        """Why a card worded now must not be shown, as (code, message), or
+        None. Call under self.lock. The shell words a notify event and sends
+        it back later; this applies the settings as they are at display time,
+        the same rules policy applied when the event was made: desktop
+        notifications off, snoozed, quiet hours (unless urgent and urgent is
+        let through), and details on a card after they were turned off."""
+        c = self.cfg
+        if details and not c["notificationDetails"]:
+            return "details_off", DETAILS_MSG
+        if not c["desktopNotifications"]:
+            return "suppressed", "Desktop notifications are off"
+        now = self.clock()
+        if self.snoozed_until > now:
+            return "suppressed", "Notifications are snoozed"
+        if self.policy.in_quiet(c, now) and not (urgent and c["quietHoursAllowUrgent"]):
+            return "suppressed", "Quiet hours"
+        return None
 
     def account_matches(self, login: str) -> str:
         """The verified token fingerprint if `login` is the verified account,

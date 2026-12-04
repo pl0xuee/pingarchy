@@ -262,7 +262,7 @@ Item {
     _lastConfigJson = json
     request("set_config", { config: cfg })
   }
-  onSettingsChanged: configTimer.restart()
+  onSettingsChanged: { _applyNotifySettings(); configTimer.restart() }
   Timer { id: configTimer; interval: 300; onTriggered: root._pushConfig() }
 
   // ------------------------------------------------------------ lock state
@@ -544,6 +544,14 @@ Item {
     })
   }
 
+  // Settings apply to what is still queued, not only to new events: off
+  // drops the queue, and turning details off strips them from every queued
+  // event. The backend checks again at display (Engine.desktop_refusal).
+  function _applyNotifySettings() {
+    if (setting("desktopNotifications", true) === false) _notifyQueue = []
+    else if (setting("notificationDetails", false) !== true) _notifyQueue = _notifyQueue.map(Model.redactNotification)
+  }
+
   function _queueNotification(data) {
     if (!data || typeof data !== "object") return
     if (setting("desktopNotifications", true) === false) return
@@ -570,6 +578,8 @@ Item {
     var q = _notifyQueue.slice()
     var data = q.shift()
     _notifyQueue = q
+    // details only while the setting is still on, whatever the event says
+    if (setting("notificationDetails", false) !== true) data = Model.redactNotification(data)
     // The account the notification is about, from the backend. Its buttons
     // act only for that account; "" (e.g. signed out) gives inert buttons.
     var account = String(data.account || "")
@@ -579,7 +589,8 @@ Item {
     // `account` too: the backend shows it only if that is still the
     // verified account, so one already on its way when the account changes
     // is dropped there, and the change closes the previous account's cards.
-    var params = { headline: c.headline, body: c.body, urgency: c.urgency, glyph: Model.GLYPH, account: account }
+    var params = { headline: c.headline, body: c.body, urgency: c.urgency, glyph: Model.GLYPH, account: account,
+                   details: data.details === true }
     if (summary && /^[0-9]{1,10}$/.test(_summaryId)) params.replacesId = Number(_summaryId)
     var key = String(c.key || "")
     if (!summary && /^[a-z_]{1,20}:[A-Za-z0-9:_.\/-]{1,180}$/.test(key)) {
@@ -604,8 +615,14 @@ Item {
         _summaryId = String(result.id)
         _summaryAccount = account.toLowerCase()
       }
-      // account_changed: it was about the previous account, dropped on purpose
-      if (!ok && !(error && error.code === "account_changed"))
+      var code = !ok && error ? error.code : ""
+      // details were turned off before the backend showed it: word it again
+      // without them, first in line
+      if (code === "details_off" && data.details === true)
+        root._notifyQueue = [Model.redactNotification(data)].concat(root._notifyQueue)
+      // account_changed: about the previous account; suppressed: turned off,
+      // snoozed or quiet hours since. Both dropped on purpose.
+      else if (!ok && code !== "account_changed" && code !== "suppressed")
         console.warn("pingarchy: notification not shown:", Model.plain(error && error.message ? error.message : "", 200))
       _notifyBusy = false
       Qt.callLater(root._drainNotifications)

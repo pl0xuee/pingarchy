@@ -4,7 +4,7 @@
 // imports, so tests/test_model.mjs can exercise them under node.
 
 var PLUGIN_ID = "pl0xuee.pingarchy"
-var VERSION = "0.1.18"     // keep in sync with manifest.json and backend/version.py
+var VERSION = "0.1.19"     // keep in sync with manifest.json and backend/version.py
 var REPO_URL = "https://github.com/pl0xuee/pingarchy"
 var SPONSOR_URL = "https://github.com/sponsors/pl0xuee"
 var NOTIFICATIONS_URL = "https://github.com/notifications"
@@ -312,6 +312,24 @@ function signature(items) {
 }
 
 // ------------------------------------------------------------------ notifications
+
+// A notify event without details: what the backend sends when
+// notificationDetails is off (backend/engine.py CARD_FIELDS). For events
+// already queued when the user turns details off, so none is worded with
+// what they turned off. System notices name nothing private and stay.
+var CARD_FIELDS = ["key", "kind", "group", "url", "updatedAt", "severity"]
+function redactNotification(data) {
+  var d = data || {}
+  if (d.details !== true) return d
+  var items = (Array.isArray(d.items) ? d.items : []).map(function(it) {
+    if (!it || typeof it !== "object") return {}
+    if (it.kind === "system") return it
+    var o = {}
+    for (var i = 0; i < CARD_FIELDS.length; i++) if (it[CARD_FIELDS[i]] !== undefined) o[CARD_FIELDS[i]] = it[CARD_FIELDS[i]]
+    return o
+  })
+  return Object.assign({}, d, { details: false, items: items })
+}
 
 // The text of one desktop notification. `tr` is a Translations object
 // (t(key, fallback), tn(key, count, fallback)). Returns

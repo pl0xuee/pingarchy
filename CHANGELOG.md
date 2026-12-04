@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.19 (2026-12-04)
+
+- Turning notification details off now also covers notifications that haven't been shown yet. The shell strips the repository, title and person from every notification still waiting, and words it without them. The backend also checks the setting when a card is shown, under the same lock the setting changes under. A card worded with details after they were turned off is refused, and the shell words it again without them.
+- The other notification settings apply at display time too. A notification waiting to be shown when you turn desktop notifications off, snooze, or quiet hours begin is dropped instead of shown. Urgent alerts still get through quiet hours if you let them. Turning desktop notifications off also clears the shell's queue right away.
+
 ## 0.1.18 (2026-12-04)
 
 - Notification cards no longer show anything private by default. A card says only what happened, like "Review requested" or "Checks failed", with "Open Pingarchy to see it". There's no repository, title, number or person on it, and no detail line. Omarchy keeps a card on screen while its notification list is open, and freezes it during Do Not Disturb or a fullscreen window, and a sender can't remove it then. So a card that outlives an account switch has nothing of the previous account on it. The backend removes those fields before the notification reaches the shell. Summaries still show only counts per kind. Notices about Pingarchy itself (signed out, missing scope) keep their text.

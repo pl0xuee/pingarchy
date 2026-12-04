@@ -679,7 +679,7 @@ class StatesAndCommands(EngineTestCase):
         self.first_sync()
         d = self.h.engine.diagnostics()
         self.assertNotIn(support.TOKEN, repr(d))
-        self.assertEqual(d["version"], "0.1.18")
+        self.assertEqual(d["version"], "0.1.19")
         self.assertIn("notifications", d["sources"])
 
 
@@ -951,8 +951,9 @@ class QueuedActions(EngineTestCase):
             return p["replacesId"] or 100 + len(shown)
         stub = SimpleNamespace(engine=self.h.engine, _cards=[], _cards_lock=threading.Lock(),
                                MAX_CARDS=Daemon.MAX_CARDS, notify_send=send, _withdraw_later=closed.append)
-        stub.notify = lambda account, headline="h", replaces=0: Daemon._notify(
-            stub, {"headline": headline, "account": account, "replacesId": replaces})
+        stub.notify = lambda account, headline="h", replaces=0, urgency="normal", details=False: Daemon._notify(
+            stub, {"headline": headline, "account": account, "replacesId": replaces,
+                   "urgency": urgency, "details": details})
         stub.reset = lambda: Daemon._withdraw_cards(stub)
         stub.closed_by_service = lambda nid: Daemon._card_closed(stub, nid)
         stub.sent = sent
@@ -1004,6 +1005,50 @@ class QueuedActions(EngineTestCase):
         stub.notify(self.ME, "Review requested")  # a generic card, details off
         self.h.engine.cmd_set_config({"ignoreDrafts": True})
         self.assertEqual(closed, [[101]], "only on the change")
+
+    def card_refused(self, stub, code, **kw):
+        with self.assertRaises(CommandError) as cm:
+            stub.notify(self.ME, "x", **kw)
+        self.assertEqual(cm.exception.code, code)
+
+    def test_a_card_with_details_is_refused_once_details_are_off(self):
+        self.details()
+        self.first_sync()
+        stub, shown, closed = self.notifier_stub()
+        self.assertEqual(stub.notify(self.ME, "acme/hidden · Secret", details=True), 101)
+        self.h.engine.cmd_set_config({})  # worded before this, displayed after
+        self.card_refused(stub, "details_off", details=True)
+        self.assertEqual(stub.notify(self.ME, "Review requested", details=False), 102, "the generic wording")
+        self.assertEqual(stub.notify("", "signed out", details=False), 103)
+        with self.assertRaises(CommandError):
+            stub.notify("", "x", details=True)  # not even for a notice about no account
+        self.assertEqual(shown, ["acme/hidden · Secret", "Review requested", "signed out"])
+        self.assertNotIn(104, stub._cards)
+
+    def test_cards_follow_the_settings_at_display_time(self):
+        self.first_sync()
+        stub, shown, closed = self.notifier_stub()
+        e = self.h.engine
+        e.cmd_set_config({"desktopNotifications": False})
+        self.card_refused(stub, "suppressed")
+        self.card_refused(stub, "suppressed", urgency="critical")
+        e.cmd_set_config({})
+        e.cmd_snooze_all(60)
+        self.card_refused(stub, "suppressed")
+        self.card_refused(stub, "suppressed", urgency="critical")
+        e.cmd_snooze_all(0)
+        # harness local time is 12:00 UTC
+        e.cmd_set_config({"quietHoursEnabled": True, "quietHoursStart": "11:00", "quietHoursEnd": "13:00"})
+        self.card_refused(stub, "suppressed")
+        self.card_refused(stub, "suppressed", urgency="critical")
+        e.cmd_set_config({"quietHoursEnabled": True, "quietHoursStart": "11:00", "quietHoursEnd": "13:00",
+                          "quietHoursAllowUrgent": True})
+        self.card_refused(stub, "suppressed")
+        self.assertEqual(stub.notify(self.ME, "urgent", urgency="critical"), 101, "urgent let through")
+        e.cmd_set_config({"quietHoursEnabled": True, "quietHoursStart": "13:00", "quietHoursEnd": "14:00"})
+        self.assertEqual(stub.notify(self.ME, "after"), 102)
+        self.assertEqual(shown, ["urgent", "after"])
+        self.assertEqual(stub._cards, [101, 102])
 
     def test_the_daemon_withdraws_cards_on_both_hooks(self):
         import os

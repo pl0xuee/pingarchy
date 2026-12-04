@@ -361,6 +361,13 @@ class Daemon:
         account's cards (_withdraw_cards). Such a card is transient (see
         notifier.build): never kept in the notification history.
 
+        The settings are applied again here, as they are now, under the same
+        lock set_config and snooze change them under (Engine.desktop_refusal):
+        a card worded before desktop notifications were turned off, a snooze,
+        or quiet hours began is refused (suppressed), and one worded with
+        details (`details: true`) after details were turned off is refused
+        (details_off), so the shell words it again without them.
+
         `replacesId` is honoured only for one of those open cards: a card
         replaces only Pingarchy's own card for the same account, never one
         withdrawn at a switch, a closed one, or another app's."""
@@ -369,6 +376,9 @@ class Daemon:
         with e.lock:
             if account and not e.account_matches(account):
                 raise CommandError("account_changed", ACCOUNT_MSG)
+            refusal = e.desktop_refusal(p["urgency"] == "critical", p["details"])
+            if refusal:
+                raise CommandError(*refusal)
             with self._cards_lock:
                 if p["replacesId"] and not (account and p["replacesId"] in self._cards):
                     p = dict(p, replacesId=0)

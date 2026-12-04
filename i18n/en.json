@@ -42,7 +42,7 @@
     "other": "Mark %1 notifications as read on GitHub?"
   },
   "confirm.markAllAction": "Mark all read",
-  "confirm.mute": "Stop all notifications for “%1” on GitHub?",
+  "confirm.mute": "Mute “%1” on GitHub and mark it read? You won't get notifications for it again.",
   "confirm.muteAction": "Mute",
   "confirm.muteRepo": "Mute %1? Its issues, CI and activity disappear from Pingarchy. Undo in Repos or Settings.",
   "confirm.muteRepoAction": "Mute repo",
@@ -117,6 +117,7 @@
   "hint.mute": "x mute",
   "hint.muteRepo": "M mute repo",
   "hint.open": "⏎ open",
+  "hint.openRead": "⏎ open + read",
   "hint.read": "m read",
   "hint.repos": "⏎ open · M mute · c mute CI",
   "hint.rerun": "R re-run",
@@ -264,6 +265,7 @@
   "notify.kind.workflow_approval": "Run awaiting approval",
   "notify.markRead": "Mark read",
   "notify.open": "Open",
+  "notify.openRead": "Open and mark read",
   "notify.openPanel": "Open panel",
   "notify.summary": {
     "one": "%1 new on GitHub",
@@ -366,7 +368,8 @@
   "toast.rerun": "Re-running failed jobs",
   "toast.snoozed": "Snoozed",
   "toast.snoozedAll": "Notifications snoozed",
-  "toast.threadMuted": "Thread muted on GitHub",
+  "toast.mutedUnread": "Muted on GitHub. It had new activity, so it stayed unread",
+  "toast.threadMuted": "Muted on GitHub and marked read",
   "toast.unsnoozed": "Notifications back on",
   "tooltip.backendFailed": "Backend stopped: open the panel to restart it",
   "tooltip.ci": {

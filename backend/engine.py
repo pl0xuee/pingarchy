@@ -1653,11 +1653,26 @@ class Engine:
             self.src["notifications"].forced = True
             self.wake.set()
 
-    def remote_mute(self, thread_id: int, account: str, seen: int) -> None:
-        self._check_unchanged(f"{API}/notifications/threads/{thread_id}", seen, account)
-        self.client.request("PUT", f"{API}/notifications/threads/{thread_id}/subscription", {"ignored": True},
-                            account=account)
-        self.client.request("PATCH", f"{API}/notifications/threads/{thread_id}", account=account)
+    def remote_mute(self, thread_id: int, account: str, seen: int, before: dict) -> bool:
+        """Mute the thread on GitHub, then mark it read. Both writes check
+        GitHub's copy right before they are sent: if the thread changed
+        before the mute, nothing is sent (Changed); if it changes while the
+        mute is sent, it stays muted but is left unread and shown again.
+        Returns whether it was marked read."""
+        url = f"{API}/notifications/threads/{thread_id}"
+        self._check_unchanged(url, seen, account)
+        self.client.request("PUT", f"{url}/subscription", {"ignored": True}, account=account)
+        try:
+            if self._unchanged(url, seen, account):
+                self.client.request("PATCH", url, account=account)
+                return True
+        except ApiError as e:
+            # muted already; only the mark read failed: leave it unread
+            self.log.warning("mute: mark read skipped: %s", e)
+        self.local_unhide([f"notif:{thread_id}"], before)
+        self.src["notifications"].forced = True
+        self.wake.set()
+        return False
 
     def remote_rerun(self, repo: str, run_id: int, account: str, seen: int) -> None:
         self._check_unchanged(f"{API}/repos/{repo}/actions/runs/{run_id}", seen, account)

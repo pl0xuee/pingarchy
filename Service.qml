@@ -383,7 +383,12 @@ Item {
     _hide(item.key)
     request("mute_thread", { key: item.key, seen: _seenOf(item), account: acct }, function(ok, data, error) {
       if (!ok) { _unhide(item.key); _actionFailed(error) }
-      else showToast(strings.t("toast.threadMuted", "Thread muted on GitHub"))
+      else if (data && data.markedRead === false) {
+        // muted, but it had new activity by then: left unread, shown again
+        _unhide(item.key)
+        refresh(true)
+        showToast(strings.t("toast.mutedUnread", "Muted on GitHub. It had new activity, so it stayed unread"))
+      } else showToast(strings.t("toast.threadMuted", "Muted on GitHub and marked read"))
     }, 30000)
   }
 
@@ -540,7 +545,7 @@ Item {
       const shown = Array.isArray(data.items) && data.items[0] ? data.items[0].updatedAt : 0
       var token = _newToken(key, c.url, account, shown)
       params.actions = [
-        { label: strings.t("notify.open", "Open"), argv: ["omarchy-shell", Model.PLUGIN_ID, "openItem", token] },
+        { label: /^notif:/.test(key) ? strings.t("notify.openRead", "Open and mark read") : strings.t("notify.open", "Open"), argv: ["omarchy-shell", Model.PLUGIN_ID, "openItem", token] },
         { label: strings.t("notify.markRead", "Mark read"), argv: ["omarchy-shell", Model.PLUGIN_ID, "markRead", token] }
       ]
     } else {

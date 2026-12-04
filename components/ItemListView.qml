@@ -58,7 +58,7 @@ Item {
   readonly property string hint: {
     var it = currentItem
     if (!it) return ""
-    var parts = [t("hint.open", "⏎ open")]
+    var parts = [it.threadId > 0 && it.unread ? t("hint.openRead", "⏎ open + read") : t("hint.open", "⏎ open")]
     parts.push(it.threadId > 0 ? t("hint.read", "m read") : t("hint.dismiss", "m dismiss"))
     if (it.group !== "activity") parts.push(t("hint.snooze", "s snooze"))
     if (it.threadId > 0) parts.push(t("hint.mute", "x mute"))
@@ -163,7 +163,7 @@ Item {
     case "snoozeDay": if (it.group !== "activity") svc.snooze(it, 1440); break
     case "mute":
       if (it.threadId > 0)
-        confirmRequested(Model.fmt(t("confirm.mute", "Stop all notifications for “%1” on GitHub?"), Model.plain(it.title, 80)),
+        confirmRequested(Model.fmt(t("confirm.mute", "Mute “%1” on GitHub and mark it read? You won't get notifications for it again."), Model.plain(it.title, 80)),
                          t("confirm.muteAction", "Mute"), function() { svc.muteThread(it, account) })
       break
     case "rerun":

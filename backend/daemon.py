@@ -354,11 +354,13 @@ class Daemon:
                 e.local_mark_read(key)
 
                 seen = p["seen"]
+                data = {}
 
                 def fn():
                     try:
                         if cmd == "mute_thread":
-                            e.remote_mute(tid, account, seen)
+                            # muted; marked read too unless it changed meanwhile
+                            data["markedRead"] = e.remote_mute(tid, account, seen, before)
                         else:
                             e.remote_mark_read(tid, account, seen)
                     except Exception:
@@ -398,9 +400,10 @@ class Daemon:
                 if updated > p["seen"]:
                     raise changed
                 run_id, seen = p["runId"], p["seen"]
+                data = {}
                 fn = (lambda: e.remote_approve(repo, run_id, account, seen)) if approve else (
                     lambda: e.remote_rerun(repo, run_id, account, seen))
-        self.actions.put((rid, fn, {}))
+        self.actions.put((rid, fn, data))
 
     def read_loop(self) -> None:
         stdin = sys.stdin.buffer

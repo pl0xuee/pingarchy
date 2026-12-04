@@ -59,10 +59,10 @@ Pingarchy never edits your Omarchy, Hyprland or `gh` configuration, so nothing e
 |---|---|
 | `j` / `k` | Move |
 | `1`–`5`, `h` / `l` on the tabs | Switch tab |
-| `Enter` / `o` | Open on GitHub (marks the notification read) |
+| `Enter` / `o` | Open on GitHub (marks the notification read; the hint says `open + read`) |
 | `m` | Mark read / dismiss |
 | `s` / `S` | Snooze the item for 1 hour / 1 day |
-| `x` | Mute the thread on GitHub (asks first) |
+| `x` | Mute the thread on GitHub and mark it read (asks first) |
 | `R` | Re-run failed jobs (asks first) |
 | `a` | Approve a fork's workflow run (asks first) |
 | `M` | Mute the repository in Pingarchy (asks first) |
@@ -85,7 +85,7 @@ omarchy-shell pl0xuee.pingarchy snoozeAll 60     # minutes; 0 resumes
 
 ## Notifications
 
-Anything set to **Notify** pops up as an Omarchy notification with **Open** and **Mark read** buttons. They act on the item as the card shows it: Pingarchy checks GitHub right before, and if it has new activity since, it stays unread. Summaries only have **Open panel**; **Mark all read** in the panel marks exactly the notifications it counts, and asks first. Pingarchy is careful not to be noisy:
+Anything set to **Notify** pops up as an Omarchy notification with **Open** (**Open and mark read** for a GitHub notification) and **Mark read** buttons. They act on the item as the card shows it: Pingarchy checks GitHub right before, and if it has new activity since, it stays unread. Summaries only have **Open panel**; **Mark all read** in the panel marks exactly the notifications it counts, and asks first. Pingarchy is careful not to be noisy:
 
 - The first sync, and any repo seen for the first time, only records what exists. No backlog flood.
 - Each event notifies once, ever, even across restarts.

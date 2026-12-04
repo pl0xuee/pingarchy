@@ -572,7 +572,7 @@ class StatesAndCommands(EngineTestCase):
         self.first_sync()
         d = self.h.engine.diagnostics()
         self.assertNotIn(support.TOKEN, repr(d))
-        self.assertEqual(d["version"], "0.1.8")
+        self.assertEqual(d["version"], "0.1.9")
         self.assertIn("notifications", d["sources"])
 
 
@@ -648,7 +648,7 @@ class AccountSwitch(EngineTestCase):
         result = {"marked": 0, "skipped": 0, "skippedKeys": []}
         for action in (lambda: e.remote_mark_threads([(9000000001, BIG)], account, {}, result),
                        lambda: e.remote_mark_read(9000000001, account, BIG),
-                       lambda: e.remote_mute(9000000001, account, BIG),
+                       lambda: e.remote_mute(9000000001, account, BIG, {}),
                        lambda: e.remote_rerun("pl0xuee/kvistcode", 7000000002, account, BIG),
                        lambda: e.remote_approve("pl0xuee/kvistcode", 7000000002, account, BIG)):
             with self.assertRaises(httpclient.AccountChanged):
@@ -957,6 +957,55 @@ class QueuedActions(EngineTestCase):
                 fn()
             self.assertEqual([c for c in self.h.transport.calls[n:] if c["method"] != "GET"], [], cmd)
             self.assertEqual(self.hidden(), [], "shown again")
+
+    def mute_routes(self, *updated, patch_status=205):
+        """GitHub's copy of thread 9000000001 at each check, and its writes."""
+        path = "/notifications/threads/9000000001"
+        r = self.h.transport.routes
+        r.insert(0, {"method": "PUT", "path": path + "/subscription",
+                     "responses": [ok({"ignored": True})]})
+        r.insert(0, {"method": "PATCH", "path": path, "responses": [{"status": patch_status, "json": None}]})
+        r.insert(0, {"method": "GET", "path": path, "exact": True,
+                     "responses": [ok({"updated_at": iso(u / 1000)}) for u in updated]})
+        for i in range(3):  # hit counters are per index: start these afresh
+            self.h.transport.counters.pop(i, None)
+        return engine_mod.API + path
+
+    def mute(self, seen):
+        actions, _ = self.queue("mute_thread", {"key": "notif:9000000001", "seen": seen})
+        _, fn, data = actions.get_nowait()
+        self.assertEqual(self.hidden(), ["notif:9000000001"])
+        n = len(self.h.transport.calls)
+        fn()
+        return data, [(c["method"], c["url"]) for c in self.h.transport.calls[n:]]
+
+    def test_mute_checks_github_again_before_marking_read(self):
+        self.first_sync()
+        t1 = self.t_ms(9000000001)
+        url = self.mute_routes(t1, t1)
+        data, calls = self.mute(t1)
+        self.assertEqual(calls, [("GET", url), ("PUT", url + "/subscription"), ("GET", url), ("PATCH", url)])
+        self.assertEqual(data, {"markedRead": True})
+        self.assertEqual(self.hidden(), ["notif:9000000001"])
+
+    def test_mute_leaves_new_activity_during_the_mute_unread(self):
+        self.first_sync()
+        t1 = self.t_ms(9000000001)
+        url = self.mute_routes(t1, t1 + 60000)  # a comment lands while the mute is sent
+        data, calls = self.mute(t1)
+        self.assertEqual(calls, [("GET", url), ("PUT", url + "/subscription"), ("GET", url)])
+        self.assertEqual(data, {"markedRead": False})
+        self.assertEqual(self.hidden(), [], "unread: shown again")
+        self.assertTrue(self.h.engine.src["notifications"].forced, "fetched again")
+
+    def test_mute_that_cannot_mark_read_still_reports_the_mute(self):
+        self.first_sync()
+        t1 = self.t_ms(9000000001)
+        self.mute_routes(t1, t1, patch_status=500)
+        data, calls = self.mute(t1)
+        self.assertEqual([m for m, _ in calls][:3], ["GET", "PUT", "GET"])
+        self.assertEqual(data, {"markedRead": False})
+        self.assertEqual(self.hidden(), [])
 
     def ci_run(self):
         self.h.set_data(lambda d: d["runs"]["pl0xuee/kvistcode"].update(

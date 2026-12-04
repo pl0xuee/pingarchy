@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.9 (2026-12-04)
+
+- **Mute** says what it does: its confirmation now reads "Mute … on GitHub and mark it read?". GitHub's copy of the thread is checked again right before it is marked read, not only before the mute. If new activity arrived while the mute was being sent, the thread stays muted but unread, shows up again, and a toast says so.
+- A desktop notification's **Open** button reads **Open and mark read** for GitHub notifications, and the panel hint for an unread thread reads `⏎ open + read`, since opening one marks it read.
+
 ## 0.1.8 (2026-12-04)
 
 - Every GitHub action checks GitHub's current copy right before it is sent, not only Pingarchy's last fetch. Mark read, Mark all read and Mute read each thread first and leave it unread if it has new activity after the version you saw. Mark all read shows those threads again and says how many.

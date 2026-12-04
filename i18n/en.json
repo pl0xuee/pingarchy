@@ -63,6 +63,7 @@
   "error.badLink": "That link is not a GitHub page",
   "error.generic": "Something went wrong",
   "error.accountChanged": "That was for a different GitHub account. Nothing was changed.",
+  "error.signInFirst": "Sign in to GitHub first. Nothing was changed.",
   "error.timeout": "The backend did not answer in time",
   "footer.api": "API %1/%2",
   "footer.sponsor": "Sponsor",

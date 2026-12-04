@@ -167,11 +167,11 @@ def validate(cmd: str, params) -> dict:
     if cmd in ("mark_read", "mute_thread"):
         return {"key": _key(p), "account": _account(p)}
     if cmd == "dismiss":
-        return {"key": _key(p)}
+        return {"key": _key(p), "account": _account(p)}
     if cmd == "mark_all_read":
         return {"account": _account(p)}
     if cmd == "snooze":
-        return {"key": _key(p), "minutes": _int(p, "minutes", 1, 10080)}
+        return {"key": _key(p), "minutes": _int(p, "minutes", 1, 10080), "account": _account(p)}
     if cmd == "snooze_all":
         return {"minutes": _int(p, "minutes", 0, 10080)}
     if cmd in ("rerun_failed", "approve_run"):
@@ -188,8 +188,8 @@ def validate(cmd: str, params) -> dict:
                 "actions": _actions(p)}
     if cmd == "mark_activity_seen":
         if "at" in p:
-            return {"at": _int(p, "at", 0, MAX_ID)}
-        return {}
+            return {"at": _int(p, "at", 0, MAX_ID), "account": _account(p)}
+        return {"account": _account(p)}
     return {}
 
 

@@ -144,7 +144,7 @@ class DaemonE2E(unittest.TestCase):
         rid = p.send("hello", {"protocol": 1})
         r = p.reply(rid, seen=seen)
         self.assertTrue(r["ok"])
-        self.assertEqual(r["data"], {"protocol": 1, "version": "0.1.5"})
+        self.assertEqual(r["data"], {"protocol": 1, "version": "0.1.6"})
         p.wait_for(lambda m: m.get("type") == "snapshot", seen=seen)
         rid = p.send("set_config", {"config": {}})
         self.assertTrue(p.reply(rid, seen=seen)["ok"])
@@ -189,7 +189,9 @@ class DaemonE2E(unittest.TestCase):
         del last
 
         # mark_activity_seen -> reply + snapshot with activityNew 0
-        rid = p.send("mark_activity_seen", {})
+        rid = p.send("mark_activity_seen", {"account": "someone-else"})
+        self.assertEqual(p.reply(rid)["error"]["code"], "account_changed")
+        rid = p.send("mark_activity_seen", {"account": "pl0xuee"})
         r = p.reply(rid)
         self.assertTrue(r["ok"])
         self.assertIn("activitySeenAt", r["data"])

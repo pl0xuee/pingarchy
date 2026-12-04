@@ -567,7 +567,7 @@ class StatesAndCommands(EngineTestCase):
         self.first_sync()
         d = self.h.engine.diagnostics()
         self.assertNotIn(support.TOKEN, repr(d))
-        self.assertEqual(d["version"], "0.1.5")
+        self.assertEqual(d["version"], "0.1.6")
         self.assertIn("notifications", d["sources"])
 
 
@@ -783,15 +783,43 @@ class QueuedActions(EngineTestCase):
         self.assertTrue(sent and sent[0]["ok"])
         self.assertIn("run:123", self.hidden())
 
-    def test_local_only_mark_read_works_signed_out_or_unverified(self):
+    def test_local_only_mark_read_is_bound_to_the_account_too(self):
         self.first_sync()
+        self.refused("mark_read", {"key": "run:124"}, account="someone-else")
         self.switch_unverified()
-        _, sent = self.queue("mark_read", {"key": "run:124"}, account="someone-else")
-        self.assertTrue(sent and sent[0]["ok"])
+        self.refused("mark_read", {"key": "run:124"})
         self.h.auth.mark_rejected()  # signed out: no token at all
-        _, sent = self.queue("mark_read", {"key": "run:125"})
-        self.assertTrue(sent and sent[0]["ok"])
-        self.assertTrue({"run:124", "run:125"} <= set(self.hidden()))
+        self.refused("mark_read", {"key": "run:125"})
+        self.assertEqual(self.hidden(), [], "nothing hidden")
+
+    def local(self, cmd, params, account=ME):
+        from types import SimpleNamespace
+        from backend.daemon import Daemon
+        from backend.protocol import validate
+        p = dict(params, account=account)
+        Daemon._local_action(SimpleNamespace(engine=self.h.engine), cmd, validate(cmd, p))
+
+    LOCAL = (("dismiss", {"key": "run:123"}), ("snooze", {"key": "run:123", "minutes": 60}),
+             ("mark_activity_seen", {}))
+
+    def test_dismiss_and_snooze_are_bound_to_the_account(self):
+        self.first_sync()
+        for cmd, params in self.LOCAL:
+            with self.assertRaises(CommandError) as cm:
+                self.local(cmd, params, account="someone-else")
+            self.assertEqual(cm.exception.code, "account_changed")
+        self.assertEqual(self.hidden(), [])
+        self.switch_unverified()
+        for cmd, params in self.LOCAL:
+            with self.assertRaises(CommandError):
+                self.local(cmd, params)  # the shown login, not verified for this token
+        self.assertEqual(self.hidden(), [], "a stale card cannot hide the next account's items")
+
+    def test_dismiss_and_snooze_for_the_verified_account(self):
+        self.first_sync()
+        self.local("dismiss", {"key": "run:123"}, account="PL0XUEE")
+        self.local("snooze", {"key": "run:124", "minutes": 60})
+        self.assertTrue({"run:123", "run:124"} <= set(self.hidden()))
 
     def test_enterprise_managed_user_login(self):
         self.first_sync()

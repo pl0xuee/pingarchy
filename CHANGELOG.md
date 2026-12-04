@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.6 (2026-12-04)
+
+- The tokenless **Mark all read** button on summary notifications sent by Pingarchy 0.1.0–0.1.3 no longer marks anything. It names no account, so after an update or an account switch a card still on screen could have marked another account's notifications read. It now just opens the panel, where Mark all read asks first.
+- Notification buttons change something only when they carry a token issued for the signed-in account. A raw item key (cards from 0.1.0–0.1.2), a token from before a restart, or one for another account can only open a page; it never marks read, mutes or hides anything.
+- Local changes to an account's state are bound to the verified account too, like every GitHub action: Dismiss, Snooze, Mark read on a CI run, and marking the Activity tab seen. A stale card or request can't hide the next account's items or clear its activity badge. This replaces 0.1.5's "works while signed out", which had no account to bind to; signed out, these now say "Sign in to GitHub first".
+- Pausing notifications (`snoozeAll`) stays account-free on purpose: it only silences desktop notifications and never changes anything on GitHub.
+
 ## 0.1.5 (2026-12-04)
 
 - Every GitHub action now names the account it was made for: the one signed in when you started it (when its confirmation opened), or the one a desktop notification was about. The backend refuses it, before changing anything locally or on GitHub, unless that is still the verified account. A stale Mark all read, from a card or one still queued, can no longer reach an account you switched to.

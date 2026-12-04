@@ -313,7 +313,8 @@ Item {
   }
 
   function _wrongAccount() {
-    _actionFailed({ code: "account_changed", message: strings.t("error.accountChanged", "That was for a different GitHub account. Nothing was changed.") })
+    if (accountLogin === "") _actionFailed({ code: "signed_out", message: strings.t("error.signInFirst", "Sign in to GitHub first. Nothing was changed.") })
+    else _actionFailed({ code: "account_changed", message: strings.t("error.accountChanged", "That was for a different GitHub account. Nothing was changed.") })
   }
 
   function markRead(item, quietly, account) {
@@ -351,19 +352,23 @@ Item {
     }, 30000)
   }
 
-  function snooze(item, minutes) {
+  function snooze(item, minutes, account) {
     if (!item || !item.key) return
+    var acct = _accountFor(account)
+    if (!sameAccount(acct)) { _wrongAccount(); return }
     _hide(item.key)
-    request("snooze", { key: item.key, minutes: minutes }, function(ok, data, error) {
+    request("snooze", { key: item.key, minutes: minutes, account: acct }, function(ok, data, error) {
       if (!ok) { _unhide(item.key); _actionFailed(error) }
       else showToast(strings.t("toast.snoozed", "Snoozed"))
     }, 15000)
   }
 
-  function dismiss(item) {
+  function dismiss(item, account) {
     if (!item || !item.key) return
+    var acct = _accountFor(account)
+    if (!sameAccount(acct)) { _wrongAccount(); return }
     _hide(item.key)
-    request("dismiss", { key: item.key }, function(ok, data, error) {
+    request("dismiss", { key: item.key, account: acct }, function(ok, data, error) {
       if (!ok) { _unhide(item.key); _actionFailed(error) }
     }, 15000)
   }
@@ -532,45 +537,51 @@ Item {
     target: Model.PLUGIN_ID
     enabled: root.active
 
-    // `ref` is a notification token; a raw item key also works when typed
-    // by hand. Tokens are dropped on an account switch, so a known token is
-    // for the current account or for none ("signed out" and other system
-    // notices). Anything that reaches GitHub checks the account again.
+    // `ref` is a notification token. A token keeps the account its card was
+    // about, and only a token for the signed-in account may change anything
+    // (mark read, dismiss). Anything else (a raw item key from a card sent
+    // by Pingarchy 0.1.0-0.1.2, a token from before a restart or for another
+    // account) can only open a page: it never writes, locally or on GitHub.
     function openItem(ref: string): string {
       var r = String(ref || "")
       var tok = root._notifyTokens[r]
-      if (/^[0-9a-f]{32}$/.test(r) && !tok) { Qt.openUrlExternally(Model.NOTIFICATIONS_URL); return "gone" }
-      var k = tok ? tok.key : r
+      if (!root._tokenValid(tok)) {
+        // inert: open the page (the item's, if this was its key or token)
+        const known = tok ? null : root.findItem(r)
+        const url = tok && tok.url ? tok.url : (known ? known.url : "")
+        if (url === "" || !root.openUrl(url)) Qt.openUrlExternally(Model.NOTIFICATIONS_URL)
+        return "gone"
+      }
+      var k = tok.key
       var item = root.findItem(k)
-      var acct = tok ? tok.login : root.accountLogin
-      if (item) { root.openItem(item, acct); return "ok" }
-      if (tok && tok.url) {
-        if (root.openUrl(tok.url)) {
-          if (!/^notif:/.test(k)) root.request("dismiss", { key: k })
-          else if (root.sameAccount(acct)) root.request("mark_read", { key: k, account: acct })
-        }
+      if (item) { root.openItem(item, tok.login); return "ok" }
+      if (tok.url && root.openUrl(tok.url)) {
+        if (!/^notif:/.test(k)) root.request("dismiss", { key: k, account: tok.login })
+        else root.request("mark_read", { key: k, account: tok.login })
         return "ok"
       }
       Qt.openUrlExternally(Model.NOTIFICATIONS_URL)
       return "gone"
     }
     function markRead(ref: string): string {
-      var r = String(ref || "")
-      var tok = root._notifyTokens[r]
-      if (/^[0-9a-f]{32}$/.test(r) && !tok) return "gone"
-      var k = tok ? tok.key : r
+      var tok = root._notifyTokens[String(ref || "")]
+      if (!root._tokenValid(tok)) return "gone"
+      var k = tok.key
       if (k.length === 0 || k.length > 200) return "bad key"
-      var acct = tok ? tok.login : root.accountLogin
       var item = root.findItem(k)
-      // not a GitHub thread: only hidden here, no account involved
-      if (item && !(item.threadId > 0)) { root.dismiss(item); return "ok" }
-      if (!item && !/^notif:/.test(k)) { root.request("dismiss", { key: k }); return "ok" }
-      if (!root.sameAccount(acct)) return "gone"
-      if (item) root.markRead(item, true, acct)
-      else root.request("mark_read", { key: k, account: acct })
+      if (item && !(item.threadId > 0)) { root.dismiss(item, tok.login); return "ok" }
+      if (!item && !/^notif:/.test(k)) { root.request("dismiss", { key: k, account: tok.login }); return "ok" }
+      if (item) root.markRead(item, true, tok.login)
+      else root.request("mark_read", { key: k, account: tok.login })
       return "ok"
     }
-    function markAllRead(): string { root.markAllRead(); return "ok" }
+    // The tokenless "Mark all read" button on summary cards sent by
+    // Pingarchy 0.1.0-0.1.3. It names no account, so it no longer marks
+    // anything: it opens the panel, where Mark all read asks first.
+    function markAllRead(): string {
+      Quickshell.execDetached(["omarchy-shell", "shell", "summon", Model.PLUGIN_ID])
+      return "gone"
+    }
     // The summary card's button: only for the account the summary was about.
     function markSummaryRead(ref: string): string {
       var tok = root._notifyTokens[String(ref || "")]

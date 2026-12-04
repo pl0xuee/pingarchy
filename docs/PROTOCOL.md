@@ -29,14 +29,14 @@ Unknown commands reply `ok:false, code:"unknown_command"`. Malformed params repl
 | `mark_read` | `{"key": str, "account": str}` | item key of an inbox item. If it maps to a notification thread, `PATCH /notifications/threads/{id}`; always hides it locally until it changes again. |
 | `mark_all_read` | `{"account": str}` | `PUT /notifications` with `last_read_at` = newest seen, plus local hide of every inbox and CI item. |
 | `mute_thread` | `{"key": str, "account": str}` | `PUT /notifications/threads/{id}/subscription {"ignored": true}`, then mark read. |
-| `snooze` | `{"key": str, "minutes": int}` | hide item until then (1–10080). It comes back when snooze ends or the item changes. |
+| `snooze` | `{"key": str, "minutes": int, "account": str}` | hide item until then (1–10080). It comes back when snooze ends or the item changes. |
 | `snooze_all` | `{"minutes": int}` | no desktop notifications until then (0 = cancel). Badge still updates. |
-| `dismiss` | `{"key": str}` | hide a non-thread item (CI run, activity entry) locally. |
+| `dismiss` | `{"key": str, "account": str}` | hide a non-thread item (CI run, activity entry) locally. |
 | `rerun_failed` | `{"repo": "o/r", "runId": int, "account": str}` | `POST /repos/{o}/{r}/actions/runs/{id}/rerun-failed-jobs`. |
 | `approve_run` | `{"repo": "o/r", "runId": int, "account": str}` | `POST /repos/{o}/{r}/actions/runs/{id}/approve` (fork PR waiting for approval). |
 | `diagnostics` | `{}` | reply with non-secret state: version, auth source, scopes, rate limit, per-source last status/time, DB path, log path. |
 | `notify` | `{"headline": str, "body": str, "urgency": "low"\|"normal"\|"critical", "glyph": str, "replacesId": int, "actions": [{"label": str, "argv": [str]}]}` | show a desktop notification over the session bus with Omarchy's `omarchy-glyph`, `omarchy-actions` and `omarchy-exec-argv` hints; reply `{"id": int}`. At most 3 actions; each `argv` must start with `omarchy-shell` and every word must match `[A-Za-z0-9._-]{1,64}`, so no repository, title or item key can be put on a command line (the shell passes random tokens instead). `code:"notify_unavailable"` when the bus or `python-gobject` is missing. |
-| `mark_activity_seen` | `{}` | set `activitySeenAt` = now (persisted), so `counts.activityNew` becomes 0; reply `{"activitySeenAt": ms}` and a fresh `snapshot` follows. The panel sends it when the Activity tab is shown. |
+| `mark_activity_seen` | `{"account": str}` | set `activitySeenAt` = now (persisted), so `counts.activityNew` becomes 0; reply `{"activitySeenAt": ms}` and a fresh `snapshot` follows. The panel sends it when the Activity tab is shown. |
 
 `repo` must match `^[A-Za-z0-9_.-]{1,39}/[A-Za-z0-9_.-]{1,100}$`; `runId` and thread ids must be positive integers below 2^53; `key` at most 200 chars. Anything else → `bad_params`.
 
@@ -181,6 +181,8 @@ Rules the backend applies before emitting:
 
 The shell sends the notification back with the `notify` request, and a new summary replaces the previous one (`replacesId`), so summaries never stack. The card's buttons carry a random token that maps, in the shell's memory, to the item and to `account`. Their actions send that login as `account`, so they only ever act for the account the notification was about (see "Backend notes"). An account switch drops the old tokens and any notification still queued for the old account.
 
+The shell's IPC methods behind those buttons (`omarchy-shell pl0xuee.pingarchy openItem|markRead|markSummaryRead <token>`) change something only for a token the shell issued for the signed-in account. Anything else can at most open a page: a token from before a restart or for another account, a raw item key (cards sent by 0.1.0–0.1.2), or the argument-less `markAllRead` on summary cards sent by 0.1.0–0.1.3, which now only opens the panel, where Mark all read asks first.
+
 ### `log`
 
 `{"type": "log", "data": {"level": "warn", "message": "…"}}`: optional, plain text, for the panel's diagnostics view.
@@ -236,9 +238,9 @@ Decisions the backend made where the spec above left room. None of them change a
 - `mute_thread` on a key that is not a notification thread replies `bad_params`.
 - `refresh` replies `{"queued": true}`. While the client is blocked by `Retry-After`/rate-limit reset it replies `ok:false, code:"rate_limited"`.
 - In a locked-out second instance (see below), remote commands reply `code:"busy"`. Local commands still answer.
-- Every remote command names the account it was made for in `account` (a GitHub login, compared case-insensitively): the panel sends the login signed in when the action was started (when its confirmation opened), a notification's buttons send the login the notification was about. Before anything changes, locally or on GitHub, that must be the verified account, meaning the current token was confirmed with `GET /user` to belong to it. Otherwise the reply is `code:"account_changed"`. The check and the local change run under the same lock an account switch holds.
+- Every command that changes the account's state, on GitHub or only locally (`mark_read`, `mark_all_read`, `mute_thread`, `rerun_failed`, `approve_run`, `snooze`, `dismiss`, `mark_activity_seen`), names the account it was made for in `account` (a GitHub login, compared case-insensitively): the panel sends the login signed in when the action was started (when its confirmation opened), a notification's buttons send the login the notification was about. Before anything changes, locally or on GitHub, that must be the verified account, meaning the current token was confirmed with `GET /user` to belong to it. Otherwise the reply is `code:"account_changed"`. The check and the local change run under the same lock an account switch holds.
 - A queued call is bound to the verified token's fingerprint and is sent only with that same token. If `gh` switches accounts before it runs, it replies `code:"account_changed"` and nothing reaches GitHub. Each sync is bound the same way: if the token changes mid-sync, nothing more is fetched, and the next tick verifies the new account (and clears the old account's data if it differs) first.
-- `mark_read` / `mute_thread` on a thread, and `rerun_failed` / `approve_run` on a run, that is not one of the current account's items reply `code:"not_found"`. `mark_read` on a non-thread item only hides it locally, so its account is not checked (it still has to be a valid login).
+- `mark_read` / `mute_thread` on a thread, and `rerun_failed` / `approve_run` on a run, that is not one of the current account's items reply `code:"not_found"`. `mark_read` on a non-thread item, `snooze` and `dismiss` only hide it locally, and `mark_activity_seen` only moves the activity badge, but that is the account's state (an account switch clears it), so their account is checked the same way. `snooze_all` (and the `snoozeAll` IPC method) takes no account on purpose: it only pauses desktop notifications, the setting is kept across accounts, and it never changes anything on GitHub.
 - Error codes besides the ones above: `github_error`, `offline`, `signed_out`, `no_token`, `account_changed`, `forbidden`, `not_found`, `server_error`, `bad_response` (from remote commands).
 
 **Snapshot and sync state**

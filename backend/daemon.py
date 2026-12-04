@@ -53,6 +53,8 @@ LOCK_RETRY_S = 3.0
 WORKER_ERROR_SLEEP = 2.0
 REMOTE = frozenset({"mark_read", "mark_all_read", "mute_thread", "rerun_failed", "approve_run"})
 ACCOUNT_ACTIONS = REMOTE  # GitHub write actions, each bound to the verified account
+# Item actions that only change local state, still bound to the account
+LOCAL_ACCOUNT_ACTIONS = frozenset({"dismiss", "snooze", "mark_activity_seen"})
 ACCOUNT_MSG = "This action was for a different or not yet verified GitHub account; nothing was changed"
 
 
@@ -266,14 +268,10 @@ class Daemon:
                 e.cmd_set_panel_open(p["open"])
             elif cmd == "set_locked":
                 e.cmd_set_locked(p["locked"])
-            elif cmd == "snooze":
-                e.cmd_snooze(p["key"], p["minutes"])
+            elif cmd in LOCAL_ACCOUNT_ACTIONS:
+                data = self._local_action(cmd, p)
             elif cmd == "snooze_all":
                 data = e.cmd_snooze_all(p["minutes"])
-            elif cmd == "dismiss":
-                e.cmd_dismiss(p["key"])
-            elif cmd == "mark_activity_seen":
-                data = e.cmd_mark_activity_seen(p.get("at"))
             elif cmd == "diagnostics":
                 data = e.diagnostics()
             elif cmd == "notify":
@@ -291,6 +289,24 @@ class Daemon:
             self.log.exception("command %s failed", cmd)
             self.emitter.send(reply_err(rid, "internal", type(err).__name__))
 
+    def _local_action(self, cmd: str, p: dict) -> dict:
+        """Snooze or dismiss one item, or mark the activity feed seen. Only
+        local state changes, but it is the account's state (an account switch
+        clears it), so it is bound to the account like a write: refused
+        (account_changed) unless `account` is the verified account, checked
+        under the lock an account switch resets under."""
+        e = self.engine
+        with e.lock:
+            if not e.account_matches(p["account"]):
+                raise CommandError("account_changed", ACCOUNT_MSG)
+            if cmd == "snooze":
+                e.cmd_snooze(p["key"], p["minutes"])
+            elif cmd == "dismiss":
+                e.cmd_dismiss(p["key"])
+            else:
+                return e.cmd_mark_activity_seen(p.get("at"))
+        return {}
+
     def _queue_action(self, rid, cmd: str, p: dict) -> None:
         """Queue a GitHub write action for the account it was made for.
 
@@ -299,8 +315,9 @@ class Daemon:
         buttons send the login the notification was about). Before anything
         changes, locally or on GitHub, it must be the verified account: the
         current token was confirmed to belong to it with GET /user. Otherwise
-        the command is refused with account_changed. (Marking a non-thread
-        item read only hides it locally and needs no account.)
+        the command is refused with account_changed. That includes marking
+        a non-thread item read, which only hides it locally: hidden items
+        are the account's state too.
 
         The queued job is then bound to that token's fingerprint, and the
         client sends it only with that same token. If gh switches accounts
@@ -315,15 +332,15 @@ class Daemon:
         # The check and the local change happen under the engine lock, the
         # same lock an account switch holds while it resets the state.
         with e.lock:
-            if cmd == "mark_read" and not tid:
-                # Not a GitHub thread (a CI run, a PR check): nothing is sent,
-                # it is only hidden here, so it works signed out too.
-                e.local_mark_read(p["key"])
-                self.emitter.send(reply_ok(rid, {}))
-                return
             account = e.account_matches(p["account"])
             if not account:
                 raise CommandError("account_changed", ACCOUNT_MSG)
+            if cmd == "mark_read" and not tid:
+                # Not a GitHub thread (a CI run, a PR check): nothing is sent,
+                # it is only hidden here.
+                e.local_mark_read(p["key"])
+                self.emitter.send(reply_ok(rid, {}))
+                return
             if tid:
                 if not e.known_thread(tid):
                     raise CommandError("not_found", "that notification is not in this account's inbox")

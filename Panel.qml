@@ -146,7 +146,8 @@ Panel {
   }
 
   function markActivitySeen() {
-    if (svc && svc.counts.activityNew > 0) svc.request("mark_activity_seen", {}, null, 10000)
+    if (svc && svc.counts.activityNew > 0 && svc.accountLogin !== "")
+      svc.request("mark_activity_seen", { account: svc.accountLogin }, null, 10000)
   }
 
   function updateWidgetSetting(key, value) {

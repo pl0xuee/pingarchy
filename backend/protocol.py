@@ -122,6 +122,15 @@ def _notify_account(p: dict) -> str:
     return v
 
 
+def _notify_key(p: dict) -> str:
+    """The item a single card is about ("" for a summary or a card about no
+    one item), so the backend can check at display that it is still wanted.
+    It travels only over the shell's private pipe, never on a command line."""
+    if "key" not in p or p["key"] == "":
+        return ""
+    return _key(p)
+
+
 def _repo(p: dict) -> str:
     v = p.get("repo")
     if not isinstance(v, str) or not REPO_RE.match(v) or not clean_repo(v):
@@ -215,7 +224,8 @@ def validate(cmd: str, params) -> dict:
                 "replacesId": _int(p, "replacesId", 0, 0xFFFFFFFF) if "replacesId" in p else 0,
                 "actions": _actions(p),
                 "account": _notify_account(p),
-                "details": _bool(p, "details")}
+                "details": _bool(p, "details"),
+                "key": _notify_key(p)}
     if cmd == "mark_activity_seen":
         if "at" in p:
             return {"at": _int(p, "at", 0, MAX_ID), "account": _account(p)}

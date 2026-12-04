@@ -161,6 +161,7 @@ class Daemon:
         # (see _notify): the watcher drops the ones the service closed
         self._cards: list = []
         self._cards_lock = threading.Lock()
+        self._details_cards = []  # to withdraw before set_config replies (_details_off)
         self.notify_watch = notifier.ClosedWatcher(self._card_closed)
         self.lock_wait = lock_wait
         self.dir = fsutil.secure_dir(state_path or state_dir())
@@ -190,7 +191,7 @@ class Daemon:
             on_notify=lambda p: self.emitter.send({"type": "notify", "data": p}),
             on_change=lambda: self.snap.request(),
             on_account_reset=self._withdraw_cards,
-            on_details_off=self._withdraw_cards,
+            on_details_off=self._details_off,
             lockout=self.lockout,
             paths={"state_dir": self.dir, "db": os.path.join(self.dir, DB_NAME), "log": self.log_path},
             db_note=db_note,
@@ -322,6 +323,12 @@ class Daemon:
             data: dict = {}
             if cmd == "set_config":
                 e.cmd_set_config(p["config"])
+                # details turned off: their cards are withdrawn before the
+                # reply, so the shell shows the setting as applied only once
+                # no card worded under the old one is still showing
+                ids, self._details_cards = self._details_cards, []
+                if ids:
+                    self._withdraw_now(ids)
             elif cmd == "refresh":
                 data = e.cmd_refresh(p["force"])
             elif cmd == "set_panel_open":
@@ -376,7 +383,7 @@ class Daemon:
         with e.lock:
             if account and not e.account_matches(account):
                 raise CommandError("account_changed", ACCOUNT_MSG)
-            refusal = e.desktop_refusal(p["urgency"] == "critical", p["details"])
+            refusal = e.desktop_refusal(p["urgency"] == "critical", p["details"], p["key"])
             if refusal:
                 raise CommandError(*refusal)
             with self._cards_lock:
@@ -403,20 +410,31 @@ class Daemon:
         """Withdraw every account card still open, off this thread, so what
         it shows stops showing, on screen or anywhere the service keeps it
         (notifier.withdraw). Called by the engine under its lock when the
-        verified account changed and its data was cleared, and when the user
-        turns notificationDetails off."""
+        verified account changed and its data was cleared."""
         with self._cards_lock:
             ids, self._cards = self._cards, []
         if ids:
             self._withdraw_later(ids)
 
+    def _details_off(self) -> None:
+        """notificationDetails was turned off (called by the engine under its
+        lock, in set_config). Every open card is taken from the list here,
+        so none worded before can be replaced; the set_config handler
+        withdraws them before it replies, outside the lock. Commands are
+        handled one at a time in order, so a card the shell sent before the
+        change is already shown and listed, and is withdrawn with the rest."""
+        with self._cards_lock:
+            ids, self._cards = self._cards, []
+        self._details_cards = self._details_cards + ids
+
+    def _withdraw_now(self, ids: list) -> None:
+        try:
+            self.notify_withdraw(ids)
+        except Exception as err:
+            self.log.info("withdrawing cards failed: %s", type(err).__name__)
+
     def _withdraw_later(self, ids: list) -> None:
-        def run():
-            try:
-                self.notify_withdraw(ids)
-            except Exception as err:
-                self.log.info("withdrawing the previous account's cards failed: %s", type(err).__name__)
-        threading.Thread(target=run, name="withdraw-cards", daemon=True).start()
+        threading.Thread(target=self._withdraw_now, args=(ids,), name="withdraw-cards", daemon=True).start()
 
     def _local_action(self, cmd: str, p: dict) -> dict:
         """Snooze or dismiss one item, or mark the activity feed seen. Only

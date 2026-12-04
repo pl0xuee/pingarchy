@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.20 (2026-12-04)
+
+- Turning notification details off takes effect before the settings show it as done. The change goes to the backend at once instead of after the usual short delay. The backend handles one command at a time, in order, so every card after it is checked against the new setting. A card that was already on its way is shown first, then taken down along with every other card showing details, before the backend confirms the change. Until then the setting reads "Applying…". Turning desktop notifications off is sent at once too.
+- A notification still waiting to be shown is dropped if its item was muted, filtered out by your organization filters, turned down from Notify, snoozed or dismissed in the meantime. The backend checks this when the card is shown.
+
 ## 0.1.19 (2026-12-04)
 
 - Turning notification details off now also covers notifications that haven't been shown yet. The shell strips the repository, title and person from every notification still waiting, and words it without them. The backend also checks the setting when a card is shown, under the same lock the setting changes under. A card worded with details after they were turned off is refused, and the shell words it again without them.

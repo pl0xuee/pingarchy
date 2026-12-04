@@ -54,13 +54,15 @@ Item {
   readonly property var rows: {
     var r = []
     var quiet = setting("quietHoursEnabled", false) === true
+    // not shown as in effect until the backend confirmed it (Service.qml)
+    var applying = !!(svc && svc.notifySettingsPending)
     r.push({ type: "header", label: t("settings.notifications", "Notifications") })
     r.push({ type: "toggle", key: "desktopNotifications", value: setting("desktopNotifications", true) !== false,
              title: t("settings.desktop", "Desktop notifications"),
-             subtitle: t("settings.desktopHelp", "Pop-ups for anything set to Notify") })
+             subtitle: applying ? t("settings.applying", "Applying…") : t("settings.desktopHelp", "Pop-ups for anything set to Notify") })
     r.push({ type: "toggle", key: "notificationDetails", value: setting("notificationDetails", false) === true,
              title: t("settings.details", "Show details in notifications"),
-             subtitle: t("settings.detailsHelp", "Repository, title and person on pop-ups") })
+             subtitle: applying ? t("settings.applying", "Applying…") : t("settings.detailsHelp", "Repository, title and person on pop-ups") })
     r.push({ type: "toggle", key: "showBadgeCount", value: setting("showBadgeCount", true) !== false,
              title: t("settings.badge", "Count on the bar icon") })
     r.push({ type: "toggle", key: "hideWhenIdle", value: setting("hideWhenIdle", false) === true,

@@ -679,7 +679,7 @@ class StatesAndCommands(EngineTestCase):
         self.first_sync()
         d = self.h.engine.diagnostics()
         self.assertNotIn(support.TOKEN, repr(d))
-        self.assertEqual(d["version"], "0.1.19")
+        self.assertEqual(d["version"], "0.1.20")
         self.assertIn("notifications", d["sources"])
 
 
@@ -949,11 +949,21 @@ class QueuedActions(EngineTestCase):
             sent.append(p)
             shown.append(p["headline"])
             return p["replacesId"] or 100 + len(shown)
+        import logging
+        replies, withdrawn_now = [], []
         stub = SimpleNamespace(engine=self.h.engine, _cards=[], _cards_lock=threading.Lock(),
-                               MAX_CARDS=Daemon.MAX_CARDS, notify_send=send, _withdraw_later=closed.append)
-        stub.notify = lambda account, headline="h", replaces=0, urgency="normal", details=False: Daemon._notify(
+                               MAX_CARDS=Daemon.MAX_CARDS, notify_send=send, _withdraw_later=closed.append,
+                               _details_cards=[], notify_withdraw=withdrawn_now.append, lockout="",
+                               log=logging.getLogger("test"), emitter=SimpleNamespace(send=replies.append))
+        stub.notify = lambda account, headline="h", replaces=0, urgency="normal", details=False, key="": Daemon._notify(
             stub, {"headline": headline, "account": account, "replacesId": replaces,
-                   "urgency": urgency, "details": details})
+                   "urgency": urgency, "details": details, "key": key})
+        stub._notify = lambda p: Daemon._notify(stub, p)
+        stub._withdraw_now = lambda ids: Daemon._withdraw_now(stub, ids)
+        stub._details_off = lambda: Daemon._details_off(stub)
+        # a command through the daemon's own handler, in order, as the shell sends it
+        stub.handle = lambda cmd, params: (Daemon.handle(stub, "r", cmd, params), replies.pop())[1]
+        stub.withdrawn_now = withdrawn_now
         stub.reset = lambda: Daemon._withdraw_cards(stub)
         stub.closed_by_service = lambda nid: Daemon._card_closed(stub, nid)
         stub.sent = sent
@@ -990,21 +1000,51 @@ class QueuedActions(EngineTestCase):
         stub.notify("someone-else", "new")
         self.assertEqual(stub._cards, [105])
 
-    def test_turning_details_off_closes_open_cards(self):
+    def test_turning_details_off_closes_open_cards_before_it_replies(self):
         self.details()
         self.first_sync()
         stub, shown, closed = self.notifier_stub()
-        self.h.engine.on_details_off = stub.reset
-        stub.notify(self.ME, "acme/hidden · Secret plan")
+        self.h.engine.on_details_off = stub._details_off
+        on = {"notificationDetails": True}
+        self.assertTrue(stub.handle("notify", {"headline": "acme/hidden · Secret plan", "account": self.ME,
+                                                "details": True})["ok"])
         stub.notify("", "signed out")
-        self.h.engine.cmd_set_config({"notificationDetails": True, "ignoreDrafts": True})
-        self.assertEqual(closed, [], "details still on")
-        self.h.engine.cmd_set_config({})
-        self.assertEqual(closed, [[101]], "the account card, not the notice")
-        self.assertEqual(stub._cards, [])
+        self.assertTrue(stub.handle("set_config", {"config": dict(on, ignoreDrafts=True)})["ok"])
+        self.assertEqual(stub.withdrawn_now, [], "details still on")
+        # the card the shell sent just before turning details off was handled
+        # first (in order): it is withdrawn before set_config replies
+        reply = stub.handle("set_config", {"config": {}})
+        self.assertTrue(reply["ok"])
+        self.assertEqual(stub.withdrawn_now, [[101]], "the account card, not the notice")
+        self.assertEqual(closed, [], "not left to a background thread")
+        self.assertEqual((stub._cards, stub._details_cards), ([], []))
+        # and one sent after it is refused
+        r = stub.handle("notify", {"headline": "acme/hidden · Late", "account": self.ME, "details": True})
+        self.assertEqual(r["error"]["code"], "details_off")
         stub.notify(self.ME, "Review requested")  # a generic card, details off
-        self.h.engine.cmd_set_config({"ignoreDrafts": True})
-        self.assertEqual(closed, [[101]], "only on the change")
+        stub.handle("set_config", {"config": {"ignoreDrafts": True}})
+        self.assertEqual(stub.withdrawn_now, [[101]], "only on the change")
+        self.assertEqual(shown, ["acme/hidden · Secret plan", "signed out", "Review requested"])
+
+    def test_a_card_whose_item_is_no_longer_wanted_is_refused(self):
+        self.first_sync()
+        stub, shown, closed = self.notifier_stub()
+        e = self.h.engine
+        key = "notif:9000000002"  # a mention in acme/widgets
+        self.assertEqual(stub.notify(self.ME, "a", key=key), 101)
+        e.cmd_set_config({"mutedRepos": ["acme/widgets"]})
+        self.card_refused(stub, "suppressed", key=key)
+        e.cmd_set_config({"excludeOrgs": ["ACME"]})
+        self.card_refused(stub, "suppressed", key=key)
+        e.cmd_set_config({"levels": {"mention": "badge"}})
+        self.card_refused(stub, "suppressed", key=key)
+        e.cmd_set_config({})
+        e.cmd_snooze(key, 60)
+        self.card_refused(stub, "suppressed", key=key)
+        self.assertEqual(stub.notify(self.ME, "other", key="notif:9000000001"), 102, "another item")
+        self.assertEqual(stub.notify(self.ME, "gone", key="notif:1"), 103, "an item no longer listed")
+        self.assertEqual(stub.notify("", "notice", key="system:signed_out"), 104)
+        self.assertEqual(shown, ["a", "other", "gone", "notice"])
 
     def card_refused(self, stub, code, **kw):
         with self.assertRaises(CommandError) as cm:
@@ -1059,7 +1099,7 @@ class QueuedActions(EngineTestCase):
             dm = daemon_mod.Daemon(state_path=d, transport=t, token_provider=t.token)
             try:
                 self.assertEqual(dm.engine.on_account_reset, dm._withdraw_cards)
-                self.assertEqual(dm.engine.on_details_off, dm._withdraw_cards)
+                self.assertEqual(dm.engine.on_details_off, dm._details_off)
             finally:
                 dm.store.close()
                 if isinstance(dm._lock_fd, int):

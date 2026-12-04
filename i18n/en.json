@@ -307,6 +307,7 @@
   "settings.accountHelp": "Uses your GitHub CLI login · Enter to switch",
   "settings.allowUrgent": "Let urgent alerts through",
   "settings.allowUrgentHelp": "Failing default branch and security alerts",
+  "settings.applying": "Applying…",
   "settings.badge": "Count on the bar icon",
   "settings.desktop": "Desktop notifications",
   "settings.desktopHelp": "Pop-ups for anything set to Notify",

@@ -254,15 +254,38 @@ Item {
   // ---------------------------------------------------------------- config
 
   property string _lastConfigJson: ""
+  property var _ackedConfig: null  // the config the backend last confirmed
   function _pushConfig() {
     if (!backendReady) return
     var cfg = Model.buildConfig(settings)
     var json = JSON.stringify(cfg)
     if (json === _lastConfigJson) return
     _lastConfigJson = json
-    request("set_config", { config: cfg })
+    request("set_config", { config: cfg }, function(ok) { if (ok) root._ackedConfig = cfg })
   }
-  onSettingsChanged: { _applyNotifySettings(); configTimer.restart() }
+  // Desktop notifications and their details take effect at once, not after
+  // the debounce: the backend handles commands in order, so every card sent
+  // after this is checked against the new setting, and turning details off
+  // withdraws the cards already showing before it replies. Until it does,
+  // the settings show the change as still applying.
+  readonly property bool notifySettingsPending: {
+    var want = Model.buildConfig(settings)
+    var have = _ackedConfig
+    return backendReady && !!have && (want.desktopNotifications !== have.desktopNotifications
+                                      || want.notificationDetails !== have.notificationDetails)
+  }
+  onSettingsChanged: {
+    _applyNotifySettings()
+    var want = Model.buildConfig(settings)
+    var last = _lastConfigJson ? JSON.parse(_lastConfigJson) : null
+    if (last && (want.desktopNotifications !== last.desktopNotifications
+                 || want.notificationDetails !== last.notificationDetails)) {
+      configTimer.stop()
+      _pushConfig()
+    } else {
+      configTimer.restart()
+    }
+  }
   Timer { id: configTimer; interval: 300; onTriggered: root._pushConfig() }
 
   // ------------------------------------------------------------ lock state
@@ -589,8 +612,12 @@ Item {
     // `account` too: the backend shows it only if that is still the
     // verified account, so one already on its way when the account changes
     // is dropped there, and the change closes the previous account's cards.
+    // `key`: the item a single card is about, over the private pipe only,
+    // so the backend can check at display that it is still wanted (not
+    // muted, filtered, hidden or set to a level without pop-ups since)
     var params = { headline: c.headline, body: c.body, urgency: c.urgency, glyph: Model.GLYPH, account: account,
-                   details: data.details === true }
+                   details: data.details === true,
+                   key: summary ? "" : String(c.key || "").substring(0, 200) }
     if (summary && /^[0-9]{1,10}$/.test(_summaryId)) params.replacesId = Number(_summaryId)
     var key = String(c.key || "")
     if (!summary && /^[a-z_]{1,20}:[A-Za-z0-9:_.\/-]{1,180}$/.test(key)) {

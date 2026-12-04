@@ -178,6 +178,14 @@ class NotifyTests(unittest.TestCase):
         for v in (None, 1, "true", "no"):
             self.assertEqual(self.code(self.good(details=v)), "bad_params", v)
 
+    def test_a_card_may_name_its_item_off_the_command_line(self):
+        self.assertEqual(validate("notify", self.good())["key"], "")
+        self.assertEqual(validate("notify", self.good(key=""))["key"], "")
+        self.assertEqual(validate("notify", self.good(key="pr:acme/widgets#5:changes_requested"))["key"],
+                         "pr:acme/widgets#5:changes_requested")
+        for v in (None, 5, "x" * 201):
+            self.assertEqual(self.code(self.good(key=v)), "bad_params", v)
+
     def test_item_keys_and_repos_cannot_reach_argv(self):
         for word in ("pr:acme/widgets#5:changes_requested", "acme/widgets", "notif:123", "a b", "", "x" * 65):
             argv = ["omarchy-shell", "pl0xuee.pingarchy", "openItem", word]

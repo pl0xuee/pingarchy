@@ -1631,13 +1631,16 @@ class Engine:
         fp = self.auth.fingerprint()
         return fp if fp and fp == self.verified_fp else ""
 
-    def desktop_refusal(self, urgent: bool, details: bool) -> tuple[str, str] | None:
+    def desktop_refusal(self, urgent: bool, details: bool, key: str = "") -> tuple[str, str] | None:
         """Why a card worded now must not be shown, as (code, message), or
         None. Call under self.lock. The shell words a notify event and sends
         it back later; this applies the settings as they are at display time,
         the same rules policy applied when the event was made: desktop
         notifications off, snoozed, quiet hours (unless urgent and urgent is
-        let through), and details on a card after they were turned off."""
+        let through), and details on a card after they were turned off. For
+        a single card, `key` is its item: one since muted, filtered out, set
+        to a level without pop-ups, snoozed or dismissed is not shown either.
+        An item no longer listed is judged by the rest."""
         c = self.cfg
         if details and not c["notificationDetails"]:
             return "details_off", DETAILS_MSG
@@ -1648,6 +1651,10 @@ class Engine:
             return "suppressed", "Notifications are snoozed"
         if self.policy.in_quiet(c, now) and not (urgent and c["quietHoursAllowUrgent"]):
             return "suppressed", "Quiet hours"
+        item = self._find(key) if key else None
+        if item is not None:
+            if self.policy._wants_desktop(c, item["kind"]) != "notify" or not self._relevant(item):
+                return "suppressed", "The item is muted, filtered, hidden or no longer notifies"
         return None
 
     def account_matches(self, login: str) -> str:

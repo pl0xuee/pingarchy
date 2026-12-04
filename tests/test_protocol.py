@@ -71,8 +71,8 @@ class ValidateTests(unittest.TestCase):
         self.assertEqual(validate("snooze", {"key": "notif:1", "minutes": 60, "account": "pl0xuee"}),
                          {"key": "notif:1", "minutes": 60, "account": "pl0xuee"})
         self.assertEqual(validate("snooze_all", {"minutes": 0}), {"minutes": 0})
-        self.assertEqual(validate("rerun_failed", {"repo": "pl0xuee/kvist.code", "runId": 2**53 - 1, "account": "pl0xuee"}),
-                         {"repo": "pl0xuee/kvist.code", "runId": 2**53 - 1, "account": "pl0xuee"})
+        self.assertEqual(validate("rerun_failed", {"repo": "pl0xuee/kvist.code", "runId": 2**53 - 1, "seen": 3, "account": "pl0xuee"}),
+                         {"repo": "pl0xuee/kvist.code", "runId": 2**53 - 1, "seen": 3, "account": "pl0xuee"})
         items = [{"key": "notif:1", "seen": 5}, {"key": "notif:9000000001", "seen": 0}]
         self.assertEqual(validate("mark_all_read", {"items": items, "account": "a-b"}), {"items": items, "account": "a-b"})
         self.assertEqual(validate("mark_read", {"key": "notif:1", "seen": 7, "account": "A" * 39}),
@@ -94,7 +94,7 @@ class ValidateTests(unittest.TestCase):
         base = {"mark_read": {"key": "notif:1", "seen": 1}, "mute_thread": {"key": "notif:1", "seen": 1},
                 "mark_all_read": {"items": [{"key": "notif:1", "seen": 1}]},
                 "dismiss": {"key": "run:1"}, "snooze": {"key": "run:1", "minutes": 60},
-                "rerun_failed": {"repo": "a/b", "runId": 1}, "approve_run": {"repo": "a/b", "runId": 1}}
+                "rerun_failed": {"repo": "a/b", "runId": 1, "seen": 1}, "approve_run": {"repo": "a/b", "runId": 1, "seen": 1}}
         for cmd, params in base.items():
             for bad in (None, "", "-x", "a/b", "a b", "A" * 40, 5, "pl0xuee\n"):
                 p = dict(params)

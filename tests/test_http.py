@@ -82,7 +82,7 @@ class ConditionalTests(unittest.TestCase):
         c, t, auth, *_ = make(routes)
         c.get(API + "/notifications?all=false")
         h = t.calls[0]["headers"]
-        self.assertEqual(h["User-Agent"], "pingarchy/0.1.7")
+        self.assertEqual(h["User-Agent"], "pingarchy/0.1.8")
         self.assertEqual(h["Accept"], "application/vnd.github+json")
         self.assertEqual(h["X-GitHub-Api-Version"], "2022-11-28")
         self.assertEqual(h["Authorization"], "Bearer " + support.TOKEN)

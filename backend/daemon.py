@@ -327,7 +327,7 @@ class Daemon:
         """
         e = self.engine
         tid = e.thread_id_of(p["key"]) if cmd in ("mark_read", "mute_thread") else 0
-        changed = CommandError("changed", "That notification has new activity since it was shown; nothing was changed")
+        changed = CommandError("changed", "That has new activity since you saw it, so nothing was changed")
         if cmd == "mute_thread" and not tid:
             raise CommandError("bad_params", "'key' is not a notification thread")
         # The check and the local change happen under the engine lock, the
@@ -353,19 +353,21 @@ class Daemon:
                 before = e.hidden_before([key])
                 e.local_mark_read(key)
 
+                seen = p["seen"]
+
                 def fn():
                     try:
                         if cmd == "mute_thread":
-                            e.remote_mute(tid, account)
+                            e.remote_mute(tid, account, seen)
                         else:
-                            e.remote_mark_read(tid, account)
+                            e.remote_mark_read(tid, account, seen)
                     except Exception:
                         e.local_unhide([key], before)
                         raise
             elif cmd == "mark_all_read":
                 # Exactly the threads the user confirmed, each only if it has
                 # not changed since it was shown. The rest are left unread.
-                tids, skipped = [], []
+                threads, tids, skipped = [], set(), []
                 for it in p["items"]:
                     t = e.thread_id_of(it["key"])
                     if t in tids or it["key"] in skipped:
@@ -374,26 +376,30 @@ class Daemon:
                     if updated is None or updated > it["seen"]:
                         skipped.append(it["key"])
                         continue
-                    tids.append(t)
-                keys = [f"notif:{t}" for t in tids]
+                    tids.add(t)
+                    threads.append((t, it["seen"]))
+                keys = [f"notif:{t}" for t, _ in threads]
                 before = e.hidden_before(keys)
                 for k in keys:
                     e.local_mark_read(k)
-                data = {"marked": len(tids), "skipped": len(skipped), "skippedKeys": skipped}
-                if not tids:
+                # filled in by the job: each thread is checked on GitHub again
+                data = {"marked": 0, "skipped": len(skipped), "skippedKeys": skipped}
+                if not threads:
                     self.emitter.send(reply_ok(rid, data))
                     return
-                fn = lambda: e.remote_mark_threads(tids, account, before)  # noqa: E731
+                fn = lambda: e.remote_mark_threads(threads, account, before, data)  # noqa: E731
                 self.actions.put((rid, fn, data))
                 return
             else:
                 approve = cmd == "approve_run"
-                repo = e.known_run(p["repo"], p["runId"], approve)
+                repo, updated = e.run_shown(p["repo"], p["runId"], approve)
                 if not repo:
                     raise CommandError("not_found", "that run is not one of this account's CI items")
-                run_id = p["runId"]
-                fn = (lambda: e.remote_approve(repo, run_id, account)) if approve else (
-                    lambda: e.remote_rerun(repo, run_id, account))
+                if updated > p["seen"]:
+                    raise changed
+                run_id, seen = p["runId"], p["seen"]
+                fn = (lambda: e.remote_approve(repo, run_id, account, seen)) if approve else (
+                    lambda: e.remote_rerun(repo, run_id, account, seen))
         self.actions.put((rid, fn, {}))
 
     def read_loop(self) -> None:

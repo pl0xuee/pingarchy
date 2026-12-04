@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.8 (2026-12-04)
+
+- Every GitHub action checks GitHub's current copy right before it is sent, not only Pingarchy's last fetch. Mark read, Mark all read and Mute read each thread first and leave it unread if it has new activity after the version you saw. Mark all read shows those threads again and says how many.
+- **Re-run** and **Approve** act on the run as you saw it when you confirmed. If it was re-run, cancelled or otherwise changed since, in Pingarchy's last fetch or on GitHub, nothing is sent.
+- Re-run and Approve only work on runs the CI tab shows. A run from a muted repo is refused, whatever the shell asks.
+
 ## 0.1.7 (2026-12-04)
 
 - **Mark all read** in the panel marks exactly the notifications its confirmation counted, one thread at a time. It no longer sends GitHub's account-wide "mark everything before this time read", which also marked notifications Pingarchy filters out or hides, and ones that arrived while the dialog was open. It also no longer hides CI items. A notification Pingarchy has seen change after you confirmed stays unread, and a toast says how many. Pressing `A` only works on the Inbox tab.

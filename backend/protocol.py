@@ -192,7 +192,8 @@ def validate(cmd: str, params) -> dict:
     if cmd == "snooze_all":
         return {"minutes": _int(p, "minutes", 0, 10080)}
     if cmd in ("rerun_failed", "approve_run"):
-        return {"repo": _repo(p), "runId": _int(p, "runId", 1, MAX_ID), "account": _account(p)}
+        return {"repo": _repo(p), "runId": _int(p, "runId", 1, MAX_ID), "seen": _int(p, "seen", 0, MAX_ID),
+                "account": _account(p)}
     if cmd == "notify":
         urgency = p.get("urgency", "normal")
         if urgency not in ("low", "normal", "critical"):

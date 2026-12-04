@@ -419,7 +419,7 @@ Item {
     if (!item || !(item.runId > 0) || !Model.validRepo(item.repo)) return
     var acct = _accountFor(account)
     if (!sameAccount(acct)) { _wrongAccount(); return }
-    request("rerun_failed", { repo: item.repo, runId: item.runId, account: acct }, function(ok, data, error) {
+    request("rerun_failed", { repo: item.repo, runId: item.runId, seen: _seenOf(item), account: acct }, function(ok, data, error) {
       if (!ok) _actionFailed(error)
       else showToast(strings.t("toast.rerun", "Re-running failed jobs"))
     }, 30000)
@@ -429,7 +429,7 @@ Item {
     if (!item || !(item.runId > 0) || !Model.validRepo(item.repo)) return
     var acct = _accountFor(account)
     if (!sameAccount(acct)) { _wrongAccount(); return }
-    request("approve_run", { repo: item.repo, runId: item.runId, account: acct }, function(ok, data, error) {
+    request("approve_run", { repo: item.repo, runId: item.runId, seen: _seenOf(item), account: acct }, function(ok, data, error) {
       if (!ok) _actionFailed(error)
       else { _hide(item.key); showToast(strings.t("toast.approved", "Workflow run approved")) }
     }, 30000)

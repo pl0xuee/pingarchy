@@ -42,6 +42,7 @@ from .sanitize import (
     clean_text,
     is_github_url,
     issue_url,
+    parse_iso_ms,
     pull_url,
     repo_url,
     run_url,
@@ -51,6 +52,11 @@ from .sanitize import (
 )
 from .sources import actions, followers, graphql, notifications
 from .version import PLUGIN_ID, PROTOCOL, VERSION
+
+
+class Changed(ApiError):
+    """The thread or run changed on GitHub after the version the user saw."""
+    code = "changed"
 
 SOURCE_ORDER = ("prs", "repos", "notifications", "ci", "followers", "sponsors", "release")
 BASE_INTERVAL = {"prs": 180, "repos": 600, "ci": 180, "sponsors": 900, "followers": 1800, "release": 6 * 3600}
@@ -1577,48 +1583,89 @@ class Engine:
 
     def known_run(self, repo: str, run_id: int, approve: bool) -> str:
         """The repo name as stored if run_id is a current CI item there that
-        offers this action, else ""."""
+        the CI tab shows and that offers this action, else ""."""
+        return self.run_shown(repo, run_id, approve)[0]
+
+    def run_shown(self, repo: str, run_id: int, approve: bool) -> tuple[str, int]:
+        """(repo name as stored, the item's updatedAt) for a CI item the CI
+        tab can show (not filtered out) that offers this action; ("", 0)
+        otherwise."""
         flag = "canApprove" if approve else "canRerun"
+        now_ms = self.clock() * 1000
         with self.lock:
             for name, recs in self.ci_recs.items():
                 if name.lower() != repo.lower():
                     continue
                 for r in recs.values():
                     it = r["item"]
-                    if it.get("runId") == run_id and it.get(flag):
-                        return name
-        return ""
+                    until = (r.get("meta") or {}).get("until")
+                    if (it.get("runId") == run_id and it.get(flag) and not (until and now_ms >= until)
+                            and self.visible(it, r.get("meta"))):
+                        return name, int(it.get("updatedAt") or 0)
+        return "", 0
 
-    def remote_mark_read(self, thread_id: int, account: str) -> None:
-        self.client.request("PATCH", f"{API}/notifications/threads/{thread_id}", account=account)
+    # Each write checks GitHub's current copy right before it is sent, not
+    # only the last fetch: if the thread or run changed after the version the
+    # user saw (`seen`, its updatedAt then), nothing is sent. GitHub has no
+    # conditional write for these, so the check and the write are two calls
+    # made back to back.
 
-    def remote_mark_threads(self, thread_ids, account: str, before: dict) -> None:
-        """Mark exactly these threads read, one PATCH each. There is no
-        account-wide PUT /notifications: that would also mark threads the
-        user never saw (filtered, hidden, or newer than the confirmation).
-        On a failure the threads not yet marked are shown again."""
+    def _unchanged(self, url: str, seen: int, account: str) -> bool:
+        res = self.client.request("GET", url, account=account)
+        d = res.data if isinstance(res.data, dict) else {}
+        updated = parse_iso_ms(d.get("updated_at"))
+        return 0 < updated <= seen
+
+    def _check_unchanged(self, url: str, seen: int, account: str) -> None:
+        if not self._unchanged(url, seen, account):
+            raise Changed("That has new activity since you saw it, so nothing was changed")
+
+    def remote_mark_read(self, thread_id: int, account: str, seen: int) -> None:
+        url = f"{API}/notifications/threads/{thread_id}"
+        self._check_unchanged(url, seen, account)
+        self.client.request("PATCH", url, account=account)
+
+    def remote_mark_threads(self, threads, account: str, before: dict, result: dict) -> None:
+        """Mark exactly these (thread id, seen) threads read, one PATCH each,
+        each only if GitHub's copy has not changed since `seen` (checked just
+        before). There is no account-wide PUT /notifications: that would
+        also mark threads the user never saw (filtered, hidden, or newer than
+        the confirmation). A thread that changed is left unread and shown
+        again (`result["skippedKeys"]`); on a failure, so are the threads
+        not yet marked."""
         done = 0
         try:
-            for tid in thread_ids:
-                self.client.request("PATCH", f"{API}/notifications/threads/{tid}", account=account)
+            for tid, seen in threads:
+                url = f"{API}/notifications/threads/{tid}"
+                if self._unchanged(url, seen, account):
+                    self.client.request("PATCH", url, account=account)
+                    result["marked"] += 1
+                else:
+                    key = f"notif:{tid}"
+                    self.local_unhide([key], before)
+                    result["skipped"] += 1
+                    result["skippedKeys"].append(key)
                 done += 1
         except Exception:
-            self.local_unhide([f"notif:{t}" for t in thread_ids[done:]], before)
+            self.local_unhide([f"notif:{t}" for t, _ in threads[done:]], before)
             raise
         finally:
             self.src["notifications"].forced = True
             self.wake.set()
 
-    def remote_mute(self, thread_id: int, account: str) -> None:
+    def remote_mute(self, thread_id: int, account: str, seen: int) -> None:
+        self._check_unchanged(f"{API}/notifications/threads/{thread_id}", seen, account)
         self.client.request("PUT", f"{API}/notifications/threads/{thread_id}/subscription", {"ignored": True},
                             account=account)
         self.client.request("PATCH", f"{API}/notifications/threads/{thread_id}", account=account)
 
-    def remote_rerun(self, repo: str, run_id: int, account: str) -> None:
+    def remote_rerun(self, repo: str, run_id: int, account: str, seen: int) -> None:
+        self._check_unchanged(f"{API}/repos/{repo}/actions/runs/{run_id}", seen, account)
         self.client.request("POST", f"{API}/repos/{repo}/actions/runs/{run_id}/rerun-failed-jobs", account=account)
         self._poll_repo_soon(repo)
 
-    def remote_approve(self, repo: str, run_id: int, account: str) -> None:
+    def remote_approve(self, repo: str, run_id: int, account: str, seen: int) -> None:
+        self._check_unchanged(f"{API}/repos/{repo}/actions/runs/{run_id}", seen, account)
         self.client.request("POST", f"{API}/repos/{repo}/actions/runs/{run_id}/approve", account=account)
         self._poll_repo_soon(repo)
 

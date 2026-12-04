@@ -23,6 +23,13 @@ IFACE = "org.freedesktop.Notifications"
 # What a withdrawn card is replaced with: nothing about any account, in no
 # language (the shell words everything else).
 NEUTRAL = "Pingarchy"
+# How long a card about an account stays up. Always a set time, never
+# "until dismissed" (critical): while Omarchy is quiet (Do Not Disturb, a
+# fullscreen window) it keeps a card already on screen as it is, deaf to its
+# sender's updates and close, so after an account switch only its own expiry
+# takes it away. 30 s is the longest Omarchy grants.
+EXPIRE_MS = 8000
+URGENT_EXPIRE_MS = 30000
 
 
 class Unavailable(Exception):
@@ -56,11 +63,11 @@ def _notify_call(bus, Gio, GLib, params: tuple, hints: dict, expire_ms: int = -1
     return int(reply.unpack()[0])
 
 
-def _gio_call(params: tuple, hints: dict) -> int:
+def _gio_call(params: tuple, hints: dict, expire_ms: int = -1) -> int:
     Gio, GLib = _gi()
     bus = _bus(Gio, GLib)
     try:
-        return _notify_call(bus, Gio, GLib, params, hints)
+        return _notify_call(bus, Gio, GLib, params, hints, expire_ms)
     except GLib.Error as e:
         raise Unavailable(e.message or "notification service unavailable") from e
 
@@ -85,14 +92,25 @@ def _gio_withdraw(ids: list) -> None:
             pass  # the service went away: nothing left to show it
 
 
-def build(n: dict) -> tuple[tuple, dict]:
-    """Notify parameters and Omarchy hints for a validated notify command."""
-    hints: dict = {"urgency": ("y", URGENCY[n["urgency"]])}
+def build(n: dict) -> tuple[tuple, dict, int]:
+    """Notify parameters, Omarchy hints and expiry (ms, -1 = the server's
+    default) for a validated notify command."""
+    urgency, expire_ms = n["urgency"], -1
     if n.get("account"):
         # About a GitHub account (titles, repositories): the server must not
         # keep it in its history or restore it after a restart. The panel
-        # holds everything; the card is only the alert.
-        hints["transient"] = ("b", True)
+        # holds everything; the card is only the alert. And it always times
+        # out on its own (see EXPIRE_MS): an urgent one stays longer, but is
+        # not critical, which would wait until dismissed.
+        hints_extra = {"transient": ("b", True)}
+        if urgency == "critical":
+            urgency, expire_ms = "normal", URGENT_EXPIRE_MS
+        else:
+            expire_ms = EXPIRE_MS
+    else:
+        hints_extra = {}
+    hints: dict = {"urgency": ("y", URGENCY[urgency])}
+    hints.update(hints_extra)
     if n["glyph"]:
         hints["omarchy-glyph"] = ("s", n["glyph"])
     actions = n["actions"]
@@ -100,18 +118,20 @@ def build(n: dict) -> tuple[tuple, dict]:
         hints["omarchy-actions"] = ("s", json.dumps(actions, ensure_ascii=False, separators=(",", ":")))
         # Clicking the card runs the first action, as in omarchy-notification-send.
         hints["omarchy-exec-argv"] = ("s", json.dumps(actions[0]["argv"], ensure_ascii=False, separators=(",", ":")))
-    return ("Pingarchy", n["replacesId"], n["headline"], n["body"]), hints
+    return ("Pingarchy", n["replacesId"], n["headline"], n["body"]), hints, expire_ms
 
 
 def send(n: dict, call=_gio_call) -> int:
-    params, hints = build(n)
-    return call(params, hints)
+    params, hints, expire_ms = build(n)
+    return call(params, hints, expire_ms)
 
 
 def withdraw(ids, call=_gio_withdraw) -> None:
     """Take these cards (ids from send, still open) off the screen without
     leaving their text anywhere: each is replaced in place by a neutral,
-    transient card, which is then closed. Only ever our own: ids Notify
+    transient card, which is then closed. While Omarchy is quiet it keeps a
+    card already on screen as it is; that one still leaves on its own
+    within its expiry (EXPIRE_MS). Only ever our own: ids Notify
     returned for Pingarchy's cards, and the watcher has not seen closed."""
     ids = [int(i) for i in ids if 0 < int(i) <= 0xFFFFFFFF]
     if ids:

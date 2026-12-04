@@ -92,7 +92,7 @@ Anything set to **Notify** pops up as an Omarchy notification with **Open** (**O
 - More than three events at once roll into one summary, and a new summary replaces the old one instead of stacking.
 - A CI failure that is re-run and passes within two minutes never notifies.
 - During quiet hours, notifications are held and shown as one "while you were away" summary afterwards.
-- Notifications belong to the GitHub account they are about. They are not kept in Omarchy's notification history (the panel keeps everything), so Do Not Disturb skips them instead of filing them. When you switch `gh` to another account, the previous account's cards still on screen are blanked and closed, and nothing held or still on its way for it is shown.
+- Notifications belong to the GitHub account they are about. They are not kept in Omarchy's notification history (the panel keeps everything), so Do Not Disturb skips them instead of filing them. Cards always time out on their own, after 8 seconds (30 for a failing default branch or a security alert), instead of waiting to be dismissed. When you switch `gh` to another account, the previous account's cards still on screen are blanked and closed, and nothing held or still on its way for it is shown. During Do Not Disturb or a fullscreen window, Omarchy freezes cards already on screen, so those leave when they time out.
 - Bots such as Dependabot and Renovate are ignored by default. Like GitHub itself, Pingarchy does not notify you about your own comments and issues.
 
 ## Privacy and network use

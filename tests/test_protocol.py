@@ -193,14 +193,15 @@ class NotifierTests(unittest.TestCase):
         n = validate("notify", NotifyTests().good(urgency="critical", replacesId=3))
         seen = {}
 
-        def fake_call(params, hints):
-            seen["params"], seen["hints"] = params, hints
+        def fake_call(params, hints, expire_ms):
+            seen["params"], seen["hints"], seen["expire"] = params, hints, expire_ms
             return 42
 
         self.assertEqual(notifier.send(n, call=fake_call), 42)
         self.assertEqual(seen["params"], ("Pingarchy", 3, "widgets · Review requested", "Fix the thing · alice"))
         h = seen["hints"]
-        self.assertEqual(h["urgency"], ("y", 2))
+        self.assertEqual(h["urgency"], ("y", 1), "urgent, but it times out: never critical")
+        self.assertEqual(seen["expire"], notifier.URGENT_EXPIRE_MS)
         self.assertEqual(h["omarchy-glyph"], ("s", "x"))
         self.assertEqual(json.loads(h["omarchy-actions"][1]),
                          [{"label": "Open", "argv": ["omarchy-shell", "pl0xuee.pingarchy", "openItem", "ab12cd34"]}])
@@ -209,7 +210,7 @@ class NotifierTests(unittest.TestCase):
     def test_no_actions_no_click_command(self):
         from backend import notifier
         n = validate("notify", NotifyTests().good(actions=[]))
-        _, hints = notifier.build(n)
+        _, hints, _ = notifier.build(n)
         self.assertNotIn("omarchy-actions", hints)
         self.assertNotIn("omarchy-exec-argv", hints)
 
@@ -224,10 +225,22 @@ class WithdrawTests(unittest.TestCase):
 
     def test_account_cards_stay_out_of_the_notification_history(self):
         from backend import notifier
-        _, hints = notifier.build(validate("notify", NotifyTests().good()))
+        _, hints, _ = notifier.build(validate("notify", NotifyTests().good()))
         self.assertEqual(hints["transient"], ("b", True))
-        _, hints = notifier.build(validate("notify", NotifyTests().good(account="")))
+        _, hints, _ = notifier.build(validate("notify", NotifyTests().good(account="")))
         self.assertNotIn("transient", hints, "a notice about no account carries no account data")
+
+    def test_account_cards_always_time_out_on_their_own(self):
+        # While Omarchy is quiet a card on screen ignores its sender: only
+        # its own expiry removes it after an account switch.
+        from backend import notifier
+        for urgency in ("low", "normal", "critical"):
+            _, hints, expire = notifier.build(validate("notify", NotifyTests().good(urgency=urgency)))
+            self.assertNotEqual(hints["urgency"], ("y", 2), urgency)
+            self.assertGreater(expire, 0, urgency)
+            self.assertLessEqual(expire, 30000, urgency)
+        _, hints, expire = notifier.build(validate("notify", NotifyTests().good(account="", urgency="critical")))
+        self.assertEqual((hints["urgency"], expire), (("y", 2), -1), "a notice about no account is unchanged")
 
     def test_a_withdrawn_card_says_nothing_and_is_not_kept(self):
         from backend import notifier

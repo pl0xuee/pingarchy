@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.17 (2026-12-04)
+
+- Notification cards always time out on their own: after 8 seconds, or 30 for urgent ones (a failing default branch, a security alert). Urgent cards used to wait until dismissed. During Do Not Disturb or a fullscreen window, Omarchy freezes cards already on screen, so Pingarchy can't blank or close them after an account switch. Their own timeout is what removes them, so a previous account's card is gone within 30 seconds at most.
+
 ## 0.1.16 (2026-12-04)
 
 - Pingarchy's notification cards no longer stay in Omarchy's notification history. They are marked transient, so the notification center doesn't keep them or bring them back after a restart, and Do Not Disturb skips them instead of filing them. Everything stays in the panel.

@@ -567,7 +567,7 @@ class StatesAndCommands(EngineTestCase):
         self.first_sync()
         d = self.h.engine.diagnostics()
         self.assertNotIn(support.TOKEN, repr(d))
-        self.assertEqual(d["version"], "0.1.4")
+        self.assertEqual(d["version"], "0.1.5")
         self.assertIn("notifications", d["sources"])
 
 
@@ -697,54 +697,186 @@ class AccountSwitch(EngineTestCase):
 
 
 class QueuedActions(EngineTestCase):
-    """daemon.Daemon._queue_action: binding at the moment a command arrives."""
+    """daemon.Daemon._queue_action: each write command names the account it
+    is for, and is refused before any state change unless that is the
+    verified account; queued jobs stay bound to it."""
 
-    def queue(self, cmd, params):
+    ME = "pl0xuee"  # the fixtures' viewer
+    OTHER = AccountSwitch.OTHER
+
+    def queue(self, cmd, params, account=ME):
         import queue as queue_mod
         from types import SimpleNamespace
         from backend.daemon import Daemon
+        from backend.protocol import validate
         sent = []
         stub = SimpleNamespace(engine=self.h.engine, actions=queue_mod.Queue(),
                                emitter=SimpleNamespace(send=sent.append))
-        Daemon._queue_action(stub, 1, cmd, params)
+        p = dict(params)
+        if account is not None:
+            p["account"] = account
+        Daemon._queue_action(stub, 1, cmd, validate(cmd, p))
         return stub.actions, sent
 
-    def test_refused_until_the_account_is_verified(self):
-        self.first_sync()
+    def hidden(self):
+        return [r[0] for r in self.h.store._all("SELECT key FROM hidden")]
+
+    def refused(self, cmd, params, account=ME, code="account_changed"):
+        with self.assertRaises(CommandError) as cm:
+            self.queue(cmd, params, account)
+        self.assertEqual(cm.exception.code, code, (cmd, params, account))
+
+    def switch_unverified(self):
         self.h.auth.providers = [("env", lambda: AccountSwitch.OTHER)]
         self.h.auth.load()
-        for cmd, params in (("mark_all_read", {}), ("mark_read", {"key": "notif:9000000001"}),
-                            ("rerun_failed", {"repo": "pl0xuee/kvistcode", "runId": 7000000002})):
-            with self.assertRaises(CommandError) as cm:
-                self.queue(cmd, params)
-            self.assertEqual(cm.exception.code, "account_changed", cmd)
-        self.assertNotIn("notif:9000000001", [r[0] for r in self.h.store._all("SELECT key FROM hidden")],
-                         "a refused action changes nothing locally")
+
+    CMDS = (("mark_all_read", {}), ("mark_read", {"key": "notif:9000000001"}),
+            ("mute_thread", {"key": "notif:9000000001"}),
+            ("rerun_failed", {"repo": "pl0xuee/kvistcode", "runId": 7000000002}),
+            ("approve_run", {"repo": "pl0xuee/kvistcode", "runId": 7000000002}))
+
+    def test_account_is_required(self):
+        self.first_sync()
+        for cmd, params in self.CMDS + (("mark_read", {"key": "run:123"}),):
+            self.refused(cmd, params, account=None, code="bad_params")
+
+    def test_other_account_is_refused_before_any_change(self):
+        self.first_sync()
+        for cmd, params in self.CMDS:
+            self.refused(cmd, params, account="someone-else")
+        self.assertEqual(self.hidden(), [], "nothing hidden locally")
+
+    def test_refused_until_the_new_account_is_verified(self):
+        self.first_sync()
+        self.switch_unverified()
+        for cmd, params in self.CMDS:
+            self.refused(cmd, params)  # even for the login shown so far
+        self.assertEqual(self.hidden(), [], "a refused action changes nothing locally")
+
+    def test_stale_action_for_the_old_account_after_a_verified_switch(self):
+        self.first_sync()
+        AccountSwitch.switch_token(self, "someone-else")
+        self.h.sync()
+        self.assertEqual(self.h.snapshot()["auth"]["login"], "someone-else")
+        n = len(self.h.transport.calls)
+        for cmd, params in self.CMDS:
+            self.refused(cmd, params, account=self.ME)
+        self.assertEqual(self.h.transport.calls[n:], [])
+        # the new account, named correctly, works (nothing to mark: empty is fine)
+        actions, sent = self.queue("mark_all_read", {}, account="Someone-Else")
+        self.assertTrue(sent or not actions.empty())
+
+    def test_login_case_does_not_matter(self):
+        self.first_sync()
+        actions, _ = self.queue("mark_all_read", {}, account="PL0XUEE")
+        self.assertFalse(actions.empty())
 
     def test_unknown_items_are_refused(self):
         self.first_sync()
-        with self.assertRaises(CommandError) as cm:
-            self.queue("mark_read", {"key": "notif:9000000999"})
-        self.assertEqual(cm.exception.code, "not_found")
-        with self.assertRaises(CommandError) as cm:
-            self.queue("approve_run", {"repo": "pl0xuee/kvistcode", "runId": 7000000002})
-        self.assertEqual(cm.exception.code, "not_found")
+        self.refused("mark_read", {"key": "notif:9000000999"}, code="not_found")
+        self.refused("approve_run", {"repo": "pl0xuee/kvistcode", "runId": 7000000002}, code="not_found")
 
-    def test_local_only_mark_read_needs_no_account(self):
+    def test_local_only_mark_read_hides_without_a_request(self):
         self.first_sync()
-        self.h.auth.providers = [("env", lambda: AccountSwitch.OTHER)]
-        self.h.auth.load()
         actions, sent = self.queue("mark_read", {"key": "run:123"})
         self.assertTrue(actions.empty())
         self.assertTrue(sent and sent[0]["ok"])
+        self.assertIn("run:123", self.hidden())
+
+    def test_local_only_mark_read_works_signed_out_or_unverified(self):
+        self.first_sync()
+        self.switch_unverified()
+        _, sent = self.queue("mark_read", {"key": "run:124"}, account="someone-else")
+        self.assertTrue(sent and sent[0]["ok"])
+        self.h.auth.mark_rejected()  # signed out: no token at all
+        _, sent = self.queue("mark_read", {"key": "run:125"})
+        self.assertTrue(sent and sent[0]["ok"])
+        self.assertTrue({"run:124", "run:125"} <= set(self.hidden()))
+
+    def test_enterprise_managed_user_login(self):
+        self.first_sync()
+        AccountSwitch.switch_token(self, "jdoe_acme")
+        self.h.sync()
+        self.assertEqual(self.h.snapshot()["auth"]["login"], "jdoe_acme")
+        actions, sent = self.queue("mark_all_read", {}, account="jdoe_acme")
+        self.assertTrue(sent or not actions.empty())
+
+    def test_notification_without_an_account(self):
+        self.h.auth.login = ""
+        self.h.engine._notify({"mode": "single", "items": []})
+        self.assertEqual(self.h.notifies[-1]["account"], "")
+
+    def test_token_switch_mid_sync_fetches_nothing_more(self):
+        self.first_sync()
+        e = self.h.engine
+        real = e._run_prs  # the first source of a sync
+
+        def run_then_switch(now):
+            out = real(now)
+            # another thread re-reads the token mid-sync (gh auth switch);
+            # GitHub would now answer as the other account
+            AccountSwitch.switch_token(self, "someone-else")
+            self.h.auth.load()
+            return out
+        e._run_prs = run_then_switch
+        n = len(self.h.transport.calls)
+        self.h.sync()
+        e._run_prs = real
+        other = [c for c in self.h.transport.calls[n:] if self.OTHER in c["headers"].get("Authorization", "")]
+        self.assertEqual(other, [], "nothing fetched with the unverified token")
+        self.assertEqual(self.h.snapshot()["auth"]["login"], self.ME, "viewer not taken from the new token")
+        self.assertEqual(e.verified_account(), "")
+        # the next tick checks the new account first, and resets for it
+        n = len(self.h.transport.calls)
+        self.h.sync()
+        self.assertEqual(self.h.transport.calls[n]["url"], engine_mod.API + "/user")
+        self.assertEqual(self.h.snapshot()["auth"]["login"], "someone-else")
+        self.assertTrue(e.verified_account())
 
     def test_queued_job_is_bound_to_the_account_at_queue_time(self):
         self.first_sync()
         actions, _ = self.queue("mark_all_read", {})
         _, fn, _ = actions.get_nowait()
-        self.h.auth.providers = [("env", lambda: AccountSwitch.OTHER)]
-        self.h.auth.load()
+        self.switch_unverified()
         n = len(self.h.transport.calls)
         with self.assertRaises(httpclient.AccountChanged):
             fn()
         self.assertEqual(self.h.transport.calls[n:], [])
+
+    def test_notifications_carry_their_account(self):
+        self.h.sync()
+        self.h.take()
+        self.h.set_data(lambda d: d["notifications"].append(
+            thread(9000000077, "mention", "Ping", "acme/widgets", updated=iso(self.h.clock()))))
+        self.h.sync()
+        sent = self.h.notifies
+        self.assertTrue(sent, "a new mention notifies")
+        self.assertTrue(all(n.get("account") == self.ME for n in sent))
+
+    def test_token_changing_during_the_account_check_is_not_recorded(self):
+        self.first_sync()
+        e, auth = self.h.engine, self.h.auth
+        old_fp = e.verified_fp
+        self.switch_unverified()
+        third = "ghp_thirdACCOUNTtokendddddddddddddddddddd"
+        real_clear = self.h.store.clear_http_cache
+
+        def clear_then_switch():
+            real_clear()
+            # the token changes again between reading its fingerprint and GET /user
+            auth.providers = [("env", lambda: third)]
+            auth.load()
+        self.h.store.clear_http_cache = clear_then_switch
+        n = len(self.h.transport.calls)
+        self.h.sync()
+        self.h.store.clear_http_cache = real_clear
+        self.assertEqual(self.h.transport.calls[n:], [], "GET /user not sent with a token other than the one checked")
+        self.assertEqual(e.verified_fp, old_fp, "nothing recorded")
+        self.assertEqual(e.verified_account(), "")
+        self.assertEqual(self.h.snapshot()["auth"]["login"], self.ME)
+
+    def test_notifications_without_a_verified_account_are_tagged_empty(self):
+        self.first_sync()
+        self.switch_unverified()
+        self.h.engine._notify({"mode": "single", "items": []})
+        self.assertEqual(self.h.notifies[-1]["account"], "")

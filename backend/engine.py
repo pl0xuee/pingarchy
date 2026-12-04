@@ -38,6 +38,7 @@ from .policy import Event, Policy
 from .protocol import CommandError
 from .sanitize import (
     actions_url,
+    clean_login,
     clean_text,
     is_github_url,
     issue_url,
@@ -55,7 +56,7 @@ SOURCE_ORDER = ("prs", "repos", "notifications", "ci", "followers", "sponsors", 
 BASE_INTERVAL = {"prs": 180, "repos": 600, "ci": 180, "sponsors": 900, "followers": 1800, "release": 6 * 3600}
 # Newest published Pingarchy release, for the in-panel update prompt.
 RELEASE_URL = API + "/repos/pl0xuee/pingarchy/releases/latest"
-_SEMVER_RE = re.compile(r"^v?(\d{1,4})\.(\d{1,4})\.(\d{1,4})$")
+_SEMVER_RE = re.compile(r"^v?(\d{1,4})\.(\d{1,4})\.(\d{1,4})\Z")
 
 
 def parse_version(text):
@@ -86,7 +87,7 @@ PERSIST_PR_RECS = 300
 
 LIST_CAPS = {"inbox": 200, "ci": 100, "activity": 100, "repos": 500, "sparks": 20}
 
-_NOTIF_KEY_RE = re.compile(r"^notif:(\d{1,16})$")
+_NOTIF_KEY_RE = re.compile(r"^notif:(\d{1,16})\Z")
 
 
 def backoff_delay(failures: int) -> float:
@@ -451,7 +452,13 @@ class Engine:
                 return
         if not self._account_checked(now):
             return
+        # Everything fetched from here on is bound to the account just
+        # verified: if the token changes mid-sync, nothing more is fetched
+        # (AccountChanged) and the next tick checks the new account first.
+        with self.client.bound(self.verified_fp):
+            self._sync(now, events)
 
+    def _sync(self, now: float, events: list) -> None:
         due = [s for s in SOURCE_ORDER if self.due(s) <= now]
         if self.offline:
             # cheap probe first: a conditional GET of /notifications (304 is free)
@@ -528,18 +535,21 @@ class Engine:
         if it is another account, everything from the old one is dropped
         before anything is fetched with the new token."""
         fp = self.auth.fingerprint()
-        if not fp or fp == self.store.kv_get("token_fp", ""):
+        if not fp or fp == self.verified_fp:
             return True
         if now < self.account_retry_at:
             return False
         try:
             # never answer this from a cached response of another token
             self.store.clear_http_cache()
-            res = self.client.get(API + "/user", conditional=False)
+            # bound to the token being checked: if it changes again before
+            # the request goes out, the answer would be about another token
+            # (AccountChanged, retried later) instead of recorded for this one
+            res = self.client.request("GET", API + "/user", account=fp)
             data = res.data if isinstance(res.data, dict) else {}
-            login = str(data.get("login") or "")
+            login = clean_login(data.get("login"))
             if not login:
-                raise ApiError("GET /user returned no login")
+                raise ApiError("GET /user returned no usable login")
         except (Offline, RateLimited, AuthFailed, NoToken) as e:
             self._interrupt(e, now)
             self.account_retry_at = now + ACCOUNT_RETRY
@@ -551,12 +561,15 @@ class Engine:
             self.on_change()
             return False
         self.account_retry_at = 0.0
-        previous = self.auth.login
-        if previous and previous.lower() != login.lower():
-            self._reset_account()
-        self._set_viewer(login, str(data.get("avatar_url") or ""))
-        self.store.kv_set("token_fp", fp)
-        self.verified_fp = fp
+        # one step under the lock, so a command checking the account
+        # (Daemon._queue_action) sees either the old account or the new one
+        with self.lock:
+            previous = self.auth.login
+            if previous and previous.lower() != login.lower():
+                self._reset_account()
+            self._set_viewer(login, str(data.get("avatar_url") or ""))
+            self.store.kv_set("token_fp", fp)
+            self.verified_fp = fp
         if self.offline:
             self.offline = False
             self.offline_error = ""
@@ -616,15 +629,24 @@ class Engine:
                     self.ci_emitted = dict(keep)
                 self.store.kv_set("ci_emitted", self.ci_emitted)
             for p in payloads:
-                self.on_notify(p)
+                self._notify(p)
         self.on_change()
+
+    def _notify(self, payload: dict) -> None:
+        """Emit a desktop-notification payload tagged with the account it is
+        about: the verified login, or "" when there is none (signed out, or a
+        new token not checked yet). The shell keeps that login on the
+        notification's buttons and sends it back with any action, so a card
+        or a queued notification from before an account switch can never act
+        on the new account, and one tagged "" can't act on any."""
+        self.on_notify(dict(payload, account=self.auth.login if self.verified_account() else ""))
 
     def _housekeeping(self, now: float) -> None:
         if self.snoozed_until and now >= self.snoozed_until:
             self.snoozed_until = 0.0
             self.store.kv_set("snoozed_until", 0)
         for p in self.policy.housekeeping(self.cfg, self.snoozed_until, relevant=self._relevant):
-            self.on_notify(p)
+            self._notify(p)
         day = self._day(now)
         if day != self.last_housekeeping_day:
             self.last_housekeeping_day = day
@@ -1519,6 +1541,16 @@ class Engine:
         account has not been checked yet)."""
         fp = self.auth.fingerprint()
         return fp if fp and fp == self.verified_fp else ""
+
+    def account_matches(self, login: str) -> str:
+        """The verified token fingerprint if `login` is the verified account,
+        else "". One check for "is this action for the account we are signed
+        in as, and has that account been confirmed for the current token"."""
+        fp = self.verified_account()
+        current = self.auth.login
+        if not fp or not current or current.lower() != str(login or "").lower():
+            return ""
+        return fp
 
     def known_thread(self, thread_id: int) -> bool:
         """thread_id is one of the current account's notification threads."""

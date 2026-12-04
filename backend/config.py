@@ -8,8 +8,8 @@ import re
 from .kinds import KINDS, LEVELS
 from .sanitize import clean_owner, clean_repo
 
-_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
-_BOT_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$")
+_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)\Z")
+_BOT_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?\Z")
 
 STAR_MODES = ("each", "digest", "milestones", "off")
 

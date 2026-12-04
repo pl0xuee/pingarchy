@@ -151,6 +151,8 @@ Item {
 
   function runAction(it, action) {
     if (!it || !svc) return
+    // The account this item belongs to: confirmed actions run for it only.
+    var account = svc.accountLogin
     switch (action) {
     case "open": svc.openItem(it); break
     case "read":
@@ -162,17 +164,17 @@ Item {
     case "mute":
       if (it.threadId > 0)
         confirmRequested(Model.fmt(t("confirm.mute", "Stop all notifications for “%1” on GitHub?"), Model.plain(it.title, 80)),
-                         t("confirm.muteAction", "Mute"), function() { svc.muteThread(it) })
+                         t("confirm.muteAction", "Mute"), function() { svc.muteThread(it, account) })
       break
     case "rerun":
       if (it.canRerun)
         confirmRequested(Model.fmt(t("confirm.rerun", "Re-run the failed jobs of this run in %1?"), Model.plain(it.repo, 140)),
-                         t("confirm.rerunAction", "Re-run"), function() { svc.rerun(it) })
+                         t("confirm.rerunAction", "Re-run"), function() { svc.rerun(it, account) })
       break
     case "approve":
       if (it.canApprove)
         confirmRequested(Model.fmt(t("confirm.approve", "Approve this workflow run from a fork in %1? Its code will run with the workflow's permissions."), Model.plain(it.repo, 140)),
-                         t("confirm.approveAction", "Approve"), function() { svc.approve(it) })
+                         t("confirm.approveAction", "Approve"), function() { svc.approve(it, account) })
       break
     case "muteRepo":
       if (Model.validRepo(it.repo)) muteRepoRequested(it.repo)

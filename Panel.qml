@@ -168,8 +168,9 @@ Panel {
 
   function markAllRead() {
     if (!svc || inboxUnread === 0) return
+    var account = svc.accountLogin  // the inbox on screen now; checked again on confirm
     openConfirm(Model.fmt(strings.tn("confirm.markAll", inboxUnread, "Mark %1 notifications as read on GitHub?"), inboxUnread),
-                t("confirm.markAllAction", "Mark all read"), function() { root.svc.markAllRead() })
+                t("confirm.markAllAction", "Mark all read"), function() { root.svc.markAllRead(account) })
   }
 
   // ------------------------------------------------------- key routing

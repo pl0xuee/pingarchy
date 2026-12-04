@@ -80,6 +80,21 @@ def _key(p: dict) -> str:
     return v
 
 
+# A GitHub login: 1-39 letters, digits, hyphens and underscores (Enterprise
+# Managed Users are named like jdoe_acme), not starting with a hyphen. Only
+# its comparison with the verified login matters (Engine.account_matches).
+LOGIN_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,38}\Z")
+
+
+def _account(p: dict) -> str:
+    """The GitHub login a write action was made for. The daemon refuses it
+    unless that is the verified account (see Daemon._queue_action)."""
+    v = p.get("account")
+    if not isinstance(v, str) or not LOGIN_RE.match(v):
+        raise bad("'account' must be the GitHub login the action is for")
+    return v
+
+
 def _repo(p: dict) -> str:
     v = p.get("repo")
     if not isinstance(v, str) or not REPO_RE.match(v) or not clean_repo(v):
@@ -90,7 +105,7 @@ def _repo(p: dict) -> str:
 # Words of a notification action's command line. omarchy-shell plus plain
 # words only: a repository, title or item key (all of which carry "/" or ":")
 # can never be put on a command line this way.
-ARGV_WORD_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+ARGV_WORD_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
 NOTIFY_HEADLINE_MAX = 200
 NOTIFY_BODY_MAX = 1000
 
@@ -149,14 +164,18 @@ def validate(cmd: str, params) -> dict:
         return {"open": _bool(p, "open")}
     if cmd == "set_locked":
         return {"locked": _bool(p, "locked")}
-    if cmd in ("mark_read", "mute_thread", "dismiss"):
+    if cmd in ("mark_read", "mute_thread"):
+        return {"key": _key(p), "account": _account(p)}
+    if cmd == "dismiss":
         return {"key": _key(p)}
+    if cmd == "mark_all_read":
+        return {"account": _account(p)}
     if cmd == "snooze":
         return {"key": _key(p), "minutes": _int(p, "minutes", 1, 10080)}
     if cmd == "snooze_all":
         return {"minutes": _int(p, "minutes", 0, 10080)}
     if cmd in ("rerun_failed", "approve_run"):
-        return {"repo": _repo(p), "runId": _int(p, "runId", 1, MAX_ID)}
+        return {"repo": _repo(p), "runId": _int(p, "runId", 1, MAX_ID), "account": _account(p)}
     if cmd == "notify":
         urgency = p.get("urgency", "normal")
         if urgency not in ("low", "normal", "critical"):

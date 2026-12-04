@@ -47,10 +47,11 @@ def has_controls(value: str) -> bool:
 
 _NEWLINE_RE = re.compile("[\t\n\r\u0085  ]")
 
-_LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$")
-_OWNER_RE = re.compile(r"^[A-Za-z0-9_.-]{1,39}$")
-REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,39}/[A-Za-z0-9_.-]{1,100}$")
-_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+# letters, digits, hyphens; underscores for Enterprise Managed Users (jdoe_acme)
+_LOGIN_RE = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,38})(?:\[bot\])?\Z")
+_OWNER_RE = re.compile(r"^[A-Za-z0-9_.-]{1,39}\Z")
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,39}/[A-Za-z0-9_.-]{1,100}\Z")
+_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}\Z")
 _TRAILING_INT_RE = re.compile(r"/(\d{1,15})/?$")
 
 GITHUB = "https://github.com"

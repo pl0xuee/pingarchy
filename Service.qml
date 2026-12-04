@@ -289,36 +289,63 @@ Item {
   }
 
   // Open an item on GitHub; reading it there counts as read here too.
-  function openItem(item) {
+  function openItem(item, account) {
     if (!item) return
     if (!openUrl(item.url)) return
-    if (item.threadId > 0 && item.unread) markRead(item, true)
+    if (item.threadId > 0 && item.unread && sameAccount(_accountFor(account))) markRead(item, true, account)
   }
 
-  function markRead(item, quietly) {
+  // ------------------------------------------------- GitHub write actions
+  // Every write action names the GitHub account it was made for: the login
+  // signed in when the user started it (opened its confirmation, clicked the
+  // card), or the login a desktop notification was about. The backend
+  // refuses it, before changing anything, unless that is still the verified
+  // account; it is checked here first so nothing is hidden optimistically.
+  readonly property string accountLogin: String(auth.login || "")
+
+  function sameAccount(account) {
+    var a = String(account === undefined || account === null ? "" : account).toLowerCase()
+    return a !== "" && a === accountLogin.toLowerCase()
+  }
+
+  function _accountFor(account) {
+    return account === undefined ? accountLogin : String(account || "")
+  }
+
+  function _wrongAccount() {
+    _actionFailed({ code: "account_changed", message: strings.t("error.accountChanged", "That was for a different GitHub account. Nothing was changed.") })
+  }
+
+  function markRead(item, quietly, account) {
     if (!item || !item.key) return
+    var acct = _accountFor(account)
+    if (!sameAccount(acct)) { _wrongAccount(); return }
     _hide(item.key)
-    request("mark_read", { key: item.key }, function(ok, data, error) {
+    request("mark_read", { key: item.key, account: acct }, function(ok, data, error) {
       if (!ok) { _unhide(item.key); _actionFailed(error) }
       else if (!quietly) showToast(strings.t("toast.markedRead", "Marked as read"))
     }, 30000)
   }
 
-  function markAllRead() {
+  function markAllRead(account) {
+    var acct = _accountFor(account)
+    if (!sameAccount(acct)) { _wrongAccount(); return }
     var stamp = Date.now()
     var next = Object.assign({}, _hidden)
     for (var i = 0; i < inbox.length; i++) if (inbox[i].threadId > 0) next[inbox[i].key] = stamp
     _hidden = next
-    request("mark_all_read", {}, function(ok, data, error) {
+    request("mark_all_read", { account: acct }, function(ok, data, error) {
       if (!ok) { _hidden = ({}); _actionFailed(error) }
       else showToast(strings.t("toast.allRead", "All caught up"))
     }, 30000)
   }
 
-  function muteThread(item) {
+  function muteThread(item, account) {
     if (!item || !(item.threadId > 0)) return
+    var acct = _accountFor(account)
+    if (!sameAccount(acct)) { _wrongAccount(); return }
     _hide(item.key)
-    request("mute_thread", { key: item.key }, function(ok, data, error) {
+    request("mute_thread", { key: item.key, account: acct }, function(ok, data, error) {
       if (!ok) { _unhide(item.key); _actionFailed(error) }
       else showToast(strings.t("toast.threadMuted", "Thread muted on GitHub"))
     }, 30000)
@@ -348,17 +375,21 @@ Item {
     }, 15000)
   }
 
-  function rerun(item) {
+  function rerun(item, account) {
     if (!item || !(item.runId > 0) || !Model.validRepo(item.repo)) return
-    request("rerun_failed", { repo: item.repo, runId: item.runId }, function(ok, data, error) {
+    var acct = _accountFor(account)
+    if (!sameAccount(acct)) { _wrongAccount(); return }
+    request("rerun_failed", { repo: item.repo, runId: item.runId, account: acct }, function(ok, data, error) {
       if (!ok) _actionFailed(error)
       else showToast(strings.t("toast.rerun", "Re-running failed jobs"))
     }, 30000)
   }
 
-  function approve(item) {
+  function approve(item, account) {
     if (!item || !(item.runId > 0) || !Model.validRepo(item.repo)) return
-    request("approve_run", { repo: item.repo, runId: item.runId }, function(ok, data, error) {
+    var acct = _accountFor(account)
+    if (!sameAccount(acct)) { _wrongAccount(); return }
+    request("approve_run", { repo: item.repo, runId: item.runId, account: acct }, function(ok, data, error) {
       if (!ok) _actionFailed(error)
       else { _hide(item.key); showToast(strings.t("toast.approved", "Workflow run approved")) }
     }, 30000)
@@ -404,14 +435,30 @@ Item {
   property var _notifyQueue: []
   property bool _notifyBusy: false
   property string _summaryId: ""
+  property string _summaryAccount: ""  // whose summary _summaryId shows
   // The card's buttons run `omarchy-shell pl0xuee.pingarchy <method> <token>`,
   // and that command line is public. So they carry a random token, never the
   // item key (which names the repository); this maps the token back.
-  // Each token also remembers the account it was shown for: after a switch
-  // to another GitHub account the old cards' buttons do nothing.
+  // Each token also keeps the account the notification was about (the
+  // backend tags every notification with it). The buttons send that login
+  // with their action, so after a switch to another GitHub account an old
+  // card, or one still queued here, can never act on the new account.
   property var _notifyTokens: ({})
-  readonly property string _accountLogin: String(auth.login || "").toLowerCase()
-  on_AccountLoginChanged: { _notifyTokens = ({}); _summaryId = "" }
+  // A switch drops what is still queued for the previous account (one about
+  // no account, like "signed out", stays) and every old card's buttons.
+  onAccountLoginChanged: {
+    var login = accountLogin.toLowerCase()
+    // keep the new account's own tokens: its notifications can arrive just
+    // before the snapshot that changes the login
+    var kept = ({})
+    for (const t in _notifyTokens) if (_notifyTokens[t].login === login) kept[t] = _notifyTokens[t]
+    _notifyTokens = kept
+    if (_summaryAccount !== login) _summaryId = ""
+    _notifyQueue = _notifyQueue.filter(function(d) {
+      var a = String(d.account || "").toLowerCase()
+      return a === "" || a === login
+    })
+  }
 
   function _queueNotification(data) {
     if (!data || typeof data !== "object") return
@@ -423,11 +470,11 @@ Item {
     _drainNotifications()
   }
 
-  function _newToken(key, url) {
+  function _newToken(key, url, account) {
     var token = ""
     for (var i = 0; i < 4; i++) token += Math.floor(Math.random() * 0x100000000).toString(16).padStart(8, "0")
     var tokens = Object.assign({}, _notifyTokens)
-    tokens[token] = { key: key, url: url, login: _accountLogin }
+    tokens[token] = { key: key, url: url, login: String(account || "").toLowerCase() }
     var all = Object.keys(tokens)
     if (all.length > 200) delete tokens[all[0]]
     _notifyTokens = tokens
@@ -439,6 +486,9 @@ Item {
     var q = _notifyQueue.slice()
     var data = q.shift()
     _notifyQueue = q
+    // The account the notification is about, from the backend. Its buttons
+    // act only for that account; "" (e.g. signed out) gives inert buttons.
+    var account = String(data.account || "")
     var c = Model.notificationContent(data, strings)
     if (!c.headline) { _drainNotifications(); return }
     var summary = data.mode !== "single"
@@ -446,7 +496,7 @@ Item {
     if (summary && /^[0-9]{1,10}$/.test(_summaryId)) params.replacesId = Number(_summaryId)
     var key = String(c.key || "")
     if (!summary && /^[a-z_]{1,20}:[A-Za-z0-9:_.\/-]{1,180}$/.test(key)) {
-      var token = _newToken(key, c.url)
+      var token = _newToken(key, c.url, account)
       params.actions = [
         { label: strings.t("notify.open", "Open"), argv: ["omarchy-shell", Model.PLUGIN_ID, "openItem", token] },
         { label: strings.t("notify.markRead", "Mark read"), argv: ["omarchy-shell", Model.PLUGIN_ID, "markRead", token] }
@@ -454,12 +504,15 @@ Item {
     } else {
       params.actions = [
         { label: strings.t("notify.openPanel", "Open panel"), argv: ["omarchy-shell", "shell", "summon", Model.PLUGIN_ID] },
-        { label: strings.t("notify.markAllRead", "Mark all read"), argv: ["omarchy-shell", Model.PLUGIN_ID, "markSummaryRead", _newToken("summary", "")] }
+        { label: strings.t("notify.markAllRead", "Mark all read"), argv: ["omarchy-shell", Model.PLUGIN_ID, "markSummaryRead", _newToken("summary", "", account)] }
       ]
     }
     _notifyBusy = true
     request("notify", params, function(ok, result, error) {
-      if (ok && summary && result && /^[0-9]{1,10}$/.test(String(result.id))) _summaryId = String(result.id)
+      if (ok && summary && result && /^[0-9]{1,10}$/.test(String(result.id))) {
+        _summaryId = String(result.id)
+        _summaryAccount = account.toLowerCase()
+      }
       if (!ok) console.warn("pingarchy: notification not shown:", Model.plain(error && error.message ? error.message : "", 200))
       _notifyBusy = false
       Qt.callLater(root._drainNotifications)
@@ -468,7 +521,7 @@ Item {
   onBackendReadyChanged: if (backendReady) Qt.callLater(root._drainNotifications)
 
   function _tokenValid(tok) {
-    return !!tok && tok.login !== "" && tok.login === _accountLogin
+    return !!tok && sameAccount(tok.login)
   }
 
   // --------------------------------------------------------------- IPC
@@ -480,28 +533,41 @@ Item {
     enabled: root.active
 
     // `ref` is a notification token; a raw item key also works when typed
-    // by hand.
+    // by hand. Tokens are dropped on an account switch, so a known token is
+    // for the current account or for none ("signed out" and other system
+    // notices). Anything that reaches GitHub checks the account again.
     function openItem(ref: string): string {
       var r = String(ref || "")
       var tok = root._notifyTokens[r]
-      if (/^[0-9a-f]{32}$/.test(r) && !root._tokenValid(tok)) { Qt.openUrlExternally(Model.NOTIFICATIONS_URL); return "gone" }
+      if (/^[0-9a-f]{32}$/.test(r) && !tok) { Qt.openUrlExternally(Model.NOTIFICATIONS_URL); return "gone" }
       var k = tok ? tok.key : r
       var item = root.findItem(k)
-      if (item) { root.openItem(item); return "ok" }
-      if (tok && tok.url) { root.openUrl(tok.url); root.request("mark_read", { key: k }); return "ok" }
+      var acct = tok ? tok.login : root.accountLogin
+      if (item) { root.openItem(item, acct); return "ok" }
+      if (tok && tok.url) {
+        if (root.openUrl(tok.url)) {
+          if (!/^notif:/.test(k)) root.request("dismiss", { key: k })
+          else if (root.sameAccount(acct)) root.request("mark_read", { key: k, account: acct })
+        }
+        return "ok"
+      }
       Qt.openUrlExternally(Model.NOTIFICATIONS_URL)
       return "gone"
     }
     function markRead(ref: string): string {
       var r = String(ref || "")
       var tok = root._notifyTokens[r]
-      if (/^[0-9a-f]{32}$/.test(r) && !root._tokenValid(tok)) return "gone"
+      if (/^[0-9a-f]{32}$/.test(r) && !tok) return "gone"
       var k = tok ? tok.key : r
       if (k.length === 0 || k.length > 200) return "bad key"
+      var acct = tok ? tok.login : root.accountLogin
       var item = root.findItem(k)
-      if (item && item.threadId > 0) root.markRead(item, true)
-      else if (item) root.dismiss(item)
-      else root.request("mark_read", { key: k })
+      // not a GitHub thread: only hidden here, no account involved
+      if (item && !(item.threadId > 0)) { root.dismiss(item); return "ok" }
+      if (!item && !/^notif:/.test(k)) { root.request("dismiss", { key: k }); return "ok" }
+      if (!root.sameAccount(acct)) return "gone"
+      if (item) root.markRead(item, true, acct)
+      else root.request("mark_read", { key: k, account: acct })
       return "ok"
     }
     function markAllRead(): string { root.markAllRead(); return "ok" }
@@ -509,7 +575,7 @@ Item {
     function markSummaryRead(ref: string): string {
       var tok = root._notifyTokens[String(ref || "")]
       if (!root._tokenValid(tok) || tok.key !== "summary") return "gone"
-      root.markAllRead()
+      root.markAllRead(tok.login)
       return "ok"
     }
     function refresh(): string { root.refresh(true); return "ok" }

@@ -70,8 +70,23 @@ class ValidateTests(unittest.TestCase):
         self.assertEqual(validate("refresh", {}), {"force": False})
         self.assertEqual(validate("snooze", {"key": "notif:1", "minutes": 60}), {"key": "notif:1", "minutes": 60})
         self.assertEqual(validate("snooze_all", {"minutes": 0}), {"minutes": 0})
-        self.assertEqual(validate("rerun_failed", {"repo": "pl0xuee/kvist.code", "runId": 2**53 - 1}),
-                         {"repo": "pl0xuee/kvist.code", "runId": 2**53 - 1})
+        self.assertEqual(validate("rerun_failed", {"repo": "pl0xuee/kvist.code", "runId": 2**53 - 1, "account": "pl0xuee"}),
+                         {"repo": "pl0xuee/kvist.code", "runId": 2**53 - 1, "account": "pl0xuee"})
+        self.assertEqual(validate("mark_all_read", {"account": "a-b"}), {"account": "a-b"})
+        self.assertEqual(validate("mark_read", {"key": "notif:1", "account": "A" * 39}),
+                         {"key": "notif:1", "account": "A" * 39})
+        self.assertEqual(validate("dismiss", {"key": "run:1"}), {"key": "run:1"})
+        self.assertEqual(validate("mark_all_read", {"account": "jdoe_acme"}), {"account": "jdoe_acme"})
+
+    def test_write_commands_need_a_valid_account(self):
+        base = {"mark_read": {"key": "notif:1"}, "mute_thread": {"key": "notif:1"}, "mark_all_read": {},
+                "rerun_failed": {"repo": "a/b", "runId": 1}, "approve_run": {"repo": "a/b", "runId": 1}}
+        for cmd, params in base.items():
+            for bad in (None, "", "-x", "a/b", "a b", "A" * 40, 5, "pl0xuee\n"):
+                p = dict(params)
+                if bad is not None:
+                    p["account"] = bad
+                self.assertEqual(self.code(cmd, p), "bad_params", (cmd, bad))
         self.assertEqual(validate("mark_activity_seen", {}), {})
 
 

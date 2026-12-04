@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.5 (2026-12-04)
+
+- Every GitHub action now names the account it was made for: the one signed in when you started it (when its confirmation opened), or the one a desktop notification was about. The backend refuses it, before changing anything locally or on GitHub, unless that is still the verified account. A stale Mark all read, from a card or one still queued, can no longer reach an account you switched to.
+- Desktop notifications carry the account they are about, and their buttons act only for it. Notifications still queued for the previous account are dropped on a switch.
+- A sync is bound to the verified account too: if the token changes mid-sync, nothing more is fetched, and the new account is checked (and the old account's data cleared) first.
+- Marking a CI run or another non-GitHub-thread item read works while signed out again; it only hides it locally.
+- Enterprise Managed User logins (with an underscore, like `jdoe_acme`) are accepted.
+- The README lists `python-gobject` (part of Omarchy's base install), used for desktop notifications.
+
 ## 0.1.4 (2026-12-04)
 
 - Every GitHub write action (mark read, mark all read, mute, re-run, approve) is bound to the account that was verified when you clicked it. If `gh` switches to another account before the action runs, it is dropped and never reaches the other account. Until a new account has been verified, actions are refused, and nothing changes locally either.

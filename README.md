@@ -23,8 +23,9 @@ The bar icon shows a count of what needs you and turns coral when a default bran
 - Omarchy 4.5 or newer
 - The GitHub CLI, signed in: `gh auth login` (Pingarchy offers to run this for you)
 - Python 3.11+ (ships with Omarchy)
+- `python-gobject`, for desktop notifications (part of Omarchy's base install)
 
-No other packages. The backend uses only the Python standard library.
+No other packages. Apart from `python-gobject`, the backend uses only the Python standard library.
 
 ## Install
 

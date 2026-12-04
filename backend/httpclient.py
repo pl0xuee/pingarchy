@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import http.client
 import json
@@ -74,9 +75,11 @@ class TokenChanged(AuthFailed):
     is not retried with it: the engine first checks which account it is."""
 
 
-class AccountChanged(ApiError):
-    """A write action was queued for one verified GitHub account, but the
-    token now in use is a different (or not yet verified) one."""
+class AccountChanged(AuthFailed):
+    """A request was bound to one verified GitHub account, but the token now
+    in use is a different (or not yet verified) one. Nothing was sent. Like
+    any auth problem it stops the current sync; the next tick checks the
+    account again before fetching anything."""
     code = "account_changed"
 
 
@@ -345,6 +348,22 @@ class GitHubClient:
         self.blocked_until = 0.0
         self.poll_interval = 60
         self.log = logsetup.get()
+        # per-thread default account binding (see bound())
+        self._binding = threading.local()
+
+    @contextlib.contextmanager
+    def bound(self, account: str):
+        """Bind every request made by this thread inside the block to the
+        account `account` (a verified token fingerprint), as if each passed
+        account=. The engine fetches a whole sync this way, so a token that
+        changes mid-sync (gh auth switch, a re-read after a 401 on another
+        thread) can never mix another account's data into this one."""
+        prev = getattr(self._binding, "account", None)
+        self._binding.account = account
+        try:
+            yield
+        finally:
+            self._binding.account = prev
 
     # ---------------------------------------------------------- state
 
@@ -428,6 +447,8 @@ class GitHubClient:
         answers 304 for data that was never stored.
         account: token fingerprint the request is bound to. If the token in
         use is not that one, nothing is sent (AccountChanged)."""
+        if account is None:
+            account = getattr(self._binding, "account", None)
         if not url.startswith("https://"):
             url = API + url
         if not is_api_url(url):

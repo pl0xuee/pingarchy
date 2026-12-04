@@ -37,6 +37,11 @@ class EngineTestCase(unittest.TestCase):
         self.h.sync()
         self.assertEqual(self.h.take(), [], "baseline must not notify")
 
+    def details(self, **cfg):
+        """Cards with repository, title and person (off by default), for
+        tests that check what an event says."""
+        self.h.engine.cmd_set_config(dict(cfg, notificationDetails=True))
+
 
 class BaselineAndDedupe(EngineTestCase):
     def test_first_sync_is_silent_and_builds_snapshot(self):
@@ -178,6 +183,7 @@ class Filters(EngineTestCase):
         self.assertEqual((item["kind"], item["actor"]), ("pr_opened", "dependabot[bot]"))
 
     def test_human_pr_opened_notifies_with_actor(self):
+        self.details()
         self.first_sync()
         self._opened_pr("mira-dev")
         self.h.sync()
@@ -275,6 +281,7 @@ class CiTests(EngineTestCase):
         self.assertEqual(self.h.take()[0]["items"][0]["kind"], "ci_failed_pr")
 
     def test_workflow_approval(self):
+        self.details()
         self.first_sync()
         self.set_runs([run(7000000007, status="action_required", updated=iso(self.h.clock() - 60))])
         self.h.sync()
@@ -291,6 +298,7 @@ class CiTests(EngineTestCase):
         self.assertEqual(self.h.take(), [])
 
     def test_ci_activity_failure_on_unpolled_repo(self):
+        self.details()
         self.first_sync()
         self.h.set_data(lambda d: d["notifications"].insert(0, {
             "id": "9600", "unread": True, "reason": "ci_activity", "updated_at": iso(self.h.clock() - 600),
@@ -346,6 +354,7 @@ class Maintainer(EngineTestCase):
         self.h.set_data(mutate)
 
     def test_star_digest_and_milestone(self):
+        self.details()
         self.first_sync()
         self.grow(12)
         self.h.sync()
@@ -375,6 +384,7 @@ class Maintainer(EngineTestCase):
         self.assertEqual(sorted(p["items"][0]["kind"] for p in out), ["milestone", "star"])
 
     def test_fork_and_follower_and_sponsor(self):
+        self.details()
         self.first_sync()
         self.grow(9, forks=2)
 
@@ -406,6 +416,101 @@ class Maintainer(EngineTestCase):
         self.h.set_data(mutate)
         self.h.sync()
         self.assertEqual(self.h.take(), [])
+
+
+class NotificationDetails(EngineTestCase):
+    """By default a desktop card carries nothing that names a repository,
+    person or title: a card can stay on screen after an account switch."""
+
+    PRIVATE = ("repo", "number", "title", "actor", "detail", "threadId", "runId")
+
+    def mentions(self, n, title="Secret plan for project x"):
+        def add(d):
+            for i in range(n):
+                d["notifications"].insert(0, thread(9700 + i, "mention", f"{title} {i}", repo="acme/hidden",
+                                                    number=70 + i, updated="2026-11-30T11:59:00Z"))
+        self.h.set_data(add)
+
+    def test_single_card_names_nothing_by_default(self):
+        self.first_sync()
+        self.mentions(1)
+        self.h.sync()
+        out = self.h.take()
+        self.assertEqual(len(out), 1)
+        p = out[0]
+        self.assertIs(p["details"], False)
+        item = p["items"][0]
+        self.assertEqual(item["kind"], "mention")
+        self.assertEqual(item["key"], "notif:9700")
+        self.assertTrue(item["url"].startswith("https://github.com/"))
+        self.assertGreater(item["updatedAt"], 0)
+        for f in self.PRIVATE:
+            self.assertNotIn(f, item)
+        self.assertNotIn("Secret", str(p))
+        self.assertNotIn("hidden", {k: v for k, v in item.items() if k not in ("key", "url")}.__repr__())
+        # the panel still has everything
+        inbox = {i["key"]: i for i in self.h.snapshot()["inbox"]}
+        self.assertEqual(inbox["notif:9700"]["title"], "Secret plan for project x 0")
+
+    def test_summary_examples_name_nothing_by_default(self):
+        self.first_sync()
+        self.mentions(5)
+        self.h.sync()
+        out = self.h.take()
+        self.assertEqual([p["mode"] for p in out], ["summary"])
+        self.assertEqual(out[0]["counts"], {"mention": 5})
+        self.assertTrue(out[0]["items"])
+        for item in out[0]["items"]:
+            for f in self.PRIVATE:
+                self.assertNotIn(f, item)
+        self.assertNotIn("Secret", str(out))
+
+    def test_details_setting_keeps_everything(self):
+        self.details()
+        self.first_sync()
+        self.mentions(1)
+        self.h.sync()
+        p = self.h.take()[0]
+        self.assertIs(p["details"], True)
+        self.assertEqual((p["items"][0]["repo"], p["items"][0]["title"]), ("acme/hidden", "Secret plan for project x 0"))
+
+    def test_turning_details_off_applies_to_the_next_card(self):
+        self.details()
+        self.first_sync()
+        self.h.engine.cmd_set_config({})
+        self.mentions(1)
+        self.h.sync()
+        p = self.h.take()[0]
+        self.assertIs(p["details"], False)
+        self.assertNotIn("title", p["items"][0])
+
+    def test_held_notifications_are_stripped_when_released(self):
+        # quiet hours hold events, then release an "away" summary
+        self.h.engine.cmd_set_config({"quietHoursEnabled": True, "quietHoursStart": "00:00", "quietHoursEnd": "23:59"})
+        self.first_sync()
+        self.mentions(2)
+        self.h.sync()
+        self.assertEqual(self.h.take(), [])
+        self.h.engine.cmd_set_config({})
+        self.h.clock.advance(61)
+        self.h.engine.tick()
+        out = self.h.take()
+        self.assertTrue(out)
+        self.assertNotIn("Secret", str(out))
+        for p in out:
+            self.assertIs(p["details"], False)
+
+    def test_system_cards_keep_their_text(self):
+        self.first_sync()
+        item = engine_mod.make_item("system", "system:signed_out", title="Signed out of GitHub",
+                                    detail="signed_out", url="https://github.com/login")
+        self.assertEqual(engine_mod._card_item(item), item)
+        self.assertIsNot(engine_mod._card_item(item), item)
+        other = engine_mod.make_item("mention", "notif:1", repo="a/b", number=3, title="t", actor="x",
+                                     detail="d", url="https://github.com/a/b/issues/3", updated=5)
+        self.assertEqual(engine_mod._card_item(other), {
+            "key": "notif:1", "kind": "mention", "group": other["group"], "url": "https://github.com/a/b/issues/3",
+            "updatedAt": 5, "severity": other["severity"]})
 
 
 class StatesAndCommands(EngineTestCase):
@@ -574,7 +679,7 @@ class StatesAndCommands(EngineTestCase):
         self.first_sync()
         d = self.h.engine.diagnostics()
         self.assertNotIn(support.TOKEN, repr(d))
-        self.assertEqual(d["version"], "0.1.17")
+        self.assertEqual(d["version"], "0.1.18")
         self.assertIn("notifications", d["sources"])
 
 
@@ -848,7 +953,7 @@ class QueuedActions(EngineTestCase):
                                MAX_CARDS=Daemon.MAX_CARDS, notify_send=send, _withdraw_later=closed.append)
         stub.notify = lambda account, headline="h", replaces=0: Daemon._notify(
             stub, {"headline": headline, "account": account, "replacesId": replaces})
-        stub.reset = lambda: Daemon._account_reset(stub)
+        stub.reset = lambda: Daemon._withdraw_cards(stub)
         stub.closed_by_service = lambda nid: Daemon._card_closed(stub, nid)
         stub.sent = sent
         return stub, shown, closed
@@ -883,6 +988,37 @@ class QueuedActions(EngineTestCase):
         self.assertEqual(stub._cards, [])
         stub.notify("someone-else", "new")
         self.assertEqual(stub._cards, [105])
+
+    def test_turning_details_off_closes_open_cards(self):
+        self.details()
+        self.first_sync()
+        stub, shown, closed = self.notifier_stub()
+        self.h.engine.on_details_off = stub.reset
+        stub.notify(self.ME, "acme/hidden · Secret plan")
+        stub.notify("", "signed out")
+        self.h.engine.cmd_set_config({"notificationDetails": True, "ignoreDrafts": True})
+        self.assertEqual(closed, [], "details still on")
+        self.h.engine.cmd_set_config({})
+        self.assertEqual(closed, [[101]], "the account card, not the notice")
+        self.assertEqual(stub._cards, [])
+        stub.notify(self.ME, "Review requested")  # a generic card, details off
+        self.h.engine.cmd_set_config({"ignoreDrafts": True})
+        self.assertEqual(closed, [[101]], "only on the change")
+
+    def test_the_daemon_withdraws_cards_on_both_hooks(self):
+        import os
+        import tempfile
+        from fake import FakeTransport
+        with tempfile.TemporaryDirectory() as d:
+            t = FakeTransport.from_dir(support.FIXTURES)
+            dm = daemon_mod.Daemon(state_path=d, transport=t, token_provider=t.token)
+            try:
+                self.assertEqual(dm.engine.on_account_reset, dm._withdraw_cards)
+                self.assertEqual(dm.engine.on_details_off, dm._withdraw_cards)
+            finally:
+                dm.store.close()
+                if isinstance(dm._lock_fd, int):
+                    os.close(dm._lock_fd)
 
     def test_a_card_replaces_only_its_own_accounts_open_card(self):
         self.first_sync()

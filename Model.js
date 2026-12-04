@@ -4,7 +4,7 @@
 // imports, so tests/test_model.mjs can exercise them under node.
 
 var PLUGIN_ID = "pl0xuee.pingarchy"
-var VERSION = "0.1.17"     // keep in sync with manifest.json and backend/version.py
+var VERSION = "0.1.18"     // keep in sync with manifest.json and backend/version.py
 var REPO_URL = "https://github.com/pl0xuee/pingarchy"
 var SPONSOR_URL = "https://github.com/sponsors/pl0xuee"
 var NOTIFICATIONS_URL = "https://github.com/notifications"
@@ -188,6 +188,7 @@ function buildConfig(settings) {
   for (var i = 0; i < extraBots.length; i++) if (bots.indexOf(extraBots[i]) === -1) bots.push(extraBots[i])
   return {
     desktopNotifications: s.desktopNotifications !== false,
+    notificationDetails: s.notificationDetails === true,
     levels: levels,
     quietHoursEnabled: s.quietHoursEnabled === true,
     quietHoursStart: _time(s.quietHoursStart, "22:00"),
@@ -323,6 +324,18 @@ function notificationContent(data, tr) {
   var urgency = d.urgent ? "critical" : "normal"
   if (d.mode === "single" && items.length === 1) {
     var it = items[0]
+    // Without notificationDetails the backend sends no repository, title or
+    // person, and the card says only what kind of event it was: a card can
+    // stay on screen after an account switch, so it must name nothing.
+    if (d.details !== true && it.kind !== "system") {
+      return {
+        headline: plain(t("notify.kind." + it.kind, String(it.kind || "")), 120),
+        body: escapeBody(t("notify.private", "Open Pingarchy to see it"), 220),
+        urgency: urgency,
+        url: safeUrl(it.url),
+        key: String(it.key || "")
+      }
+    }
     var repo = plain(it.repo, 140)
     var short = repo.indexOf("/") !== -1 ? repo.split("/")[1] : repo
     var head = t("notify.kind." + it.kind, String(it.kind || ""))

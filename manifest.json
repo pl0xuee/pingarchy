@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "pl0xuee.pingarchy",
   "name": "Pingarchy",
-  "version": "0.1.17",
+  "version": "0.1.18",
   "author": "pl0xuee",
   "license": "MIT",
   "homepage": "https://github.com/pl0xuee/pingarchy",
@@ -22,6 +22,7 @@
     "defaultSection": "right",
     "defaults": {
       "desktopNotifications": true,
+      "notificationDetails": false,
       "showBadgeCount": true,
       "hideWhenIdle": false,
       "quietHoursEnabled": false,
@@ -44,6 +45,7 @@
     },
     "schema": [
       { "key": "desktopNotifications", "type": "boolean", "label": "Desktop notifications", "defaultValue": true, "description": "Off keeps the badge and the panel up to date without pop-ups." },
+      { "key": "notificationDetails", "type": "boolean", "label": "Show details in notifications", "defaultValue": false, "description": "Off: pop-ups say only what happened, like Review requested. On: they also show the repository, title and person. A pop-up still on screen after you switch GitHub accounts can keep showing them while the notification list is open or Do Not Disturb is on." },
       { "key": "showBadgeCount", "type": "boolean", "label": "Show a count on the bar icon", "defaultValue": true },
       { "key": "hideWhenIdle", "type": "boolean", "label": "Dim the icon when all clear", "defaultValue": false },
       { "key": "quietHoursEnabled", "type": "boolean", "label": "Quiet hours", "defaultValue": false },

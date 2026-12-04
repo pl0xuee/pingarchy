@@ -269,6 +269,7 @@
   "notify.open": "Open",
   "notify.openRead": "Open and mark read",
   "notify.openPanel": "Open panel",
+  "notify.private": "Open Pingarchy to see it",
   "notify.summary": {
     "one": "%1 new on GitHub",
     "other": "%1 new on GitHub"
@@ -309,6 +310,8 @@
   "settings.badge": "Count on the bar icon",
   "settings.desktop": "Desktop notifications",
   "settings.desktopHelp": "Pop-ups for anything set to Notify",
+  "settings.details": "Show details in notifications",
+  "settings.detailsHelp": "Repository, title and person on pop-ups",
   "settings.dimIdle": "Dim the icon when all clear",
   "settings.earlier": "30 min earlier (h)",
   "settings.filters": "Filters",

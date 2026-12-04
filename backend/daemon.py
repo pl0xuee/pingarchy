@@ -189,7 +189,8 @@ class Daemon:
             self.store, self.client, self.auth,
             on_notify=lambda p: self.emitter.send({"type": "notify", "data": p}),
             on_change=lambda: self.snap.request(),
-            on_account_reset=self._account_reset,
+            on_account_reset=self._withdraw_cards,
+            on_details_off=self._withdraw_cards,
             lockout=self.lockout,
             paths={"state_dir": self.dir, "db": os.path.join(self.dir, DB_NAME), "log": self.log_path},
             db_note=db_note,
@@ -357,7 +358,7 @@ class Daemon:
         is refused (account_changed) and never shown. The check and the send
         happen under the lock an account change resets under, and the card's
         id is kept while it is open, so the change withdraws the previous
-        account's cards (_account_reset). Such a card is transient (see
+        account's cards (_withdraw_cards). Such a card is transient (see
         notifier.build): never kept in the notification history.
 
         `replacesId` is honoured only for one of those open cards: a card
@@ -388,11 +389,12 @@ class Daemon:
             if nid in self._cards:
                 self._cards = [c for c in self._cards if c != nid]
 
-    def _account_reset(self) -> None:
-        """The verified account changed and its data was cleared (called by
-        the engine under its lock): withdraw the cards still open for the
-        previous account, off this thread, so its titles stop showing, on
-        screen or anywhere the service keeps them (notifier.withdraw)."""
+    def _withdraw_cards(self) -> None:
+        """Withdraw every account card still open, off this thread, so what
+        it shows stops showing, on screen or anywhere the service keeps it
+        (notifier.withdraw). Called by the engine under its lock when the
+        verified account changed and its data was cleared, and when the user
+        turns notificationDetails off."""
         with self._cards_lock:
             ids, self._cards = self._cards, []
         if ids:

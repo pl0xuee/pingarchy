@@ -15,6 +15,7 @@ STAR_MODES = ("each", "digest", "milestones", "off")
 
 DEFAULTS = {
     "desktopNotifications": True,
+    "notificationDetails": False,
     "levels": {},
     "quietHoursEnabled": False,
     "quietHoursStart": "22:00",
@@ -92,6 +93,7 @@ def normalize(raw) -> dict:
     star_mode = raw.get("starMode")
     return {
         "desktopNotifications": _bool(raw.get("desktopNotifications"), d["desktopNotifications"]),
+        "notificationDetails": _bool(raw.get("notificationDetails"), d["notificationDetails"]),
         "levels": levels,
         "quietHoursEnabled": _bool(raw.get("quietHoursEnabled"), d["quietHoursEnabled"]),
         "quietHoursStart": _hhmm(raw.get("quietHoursStart"), d["quietHoursStart"]),

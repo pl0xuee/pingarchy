@@ -115,7 +115,7 @@ test("buildConfig clamps and validates everything", () => {
     pollIntervalSec: 5, ciRepoActivityDays: 9999, quietHoursStart: "25:00", quietHoursEnd: "07:30",
     starMode: "bogus", levels: { mention: "off", comment: "loud", nope: "notify" },
     mutedRepos: ["ok/repo", "bad repo", "ok/repo", 7], botLogins: ["my-bot[bot]", "bad login!"],
-    desktopNotifications: false,
+    desktopNotifications: false, notificationDetails: "yes",
   })
   assert.equal(c.pollIntervalSec, 60)
   assert.equal(c.ciRepoActivityDays, 365)
@@ -130,8 +130,11 @@ test("buildConfig clamps and validates everything", () => {
   assert.ok(c.botLogins.includes("dependabot[bot]"))
   assert.ok(!c.botLogins.includes("bad login!"))
   assert.equal(c.desktopNotifications, false)
+  assert.equal(c.notificationDetails, false)
+  assert.equal(M.buildConfig({ notificationDetails: true }).notificationDetails, true)
   const d = M.buildConfig(undefined)
   assert.equal(d.desktopNotifications, true)
+  assert.equal(d.notificationDetails, false)
   assert.equal(d.ignoreBots, true)
   assert.equal(Object.keys(d.levels).length, Object.keys(M.DEFAULT_LEVELS).length)
 })
@@ -209,7 +212,7 @@ test("groupItems and flatten keep order and drop junk", () => {
 
 test("notificationContent single, summary and away", () => {
   const tr = { t: (k, fb) => fb, tn: (k, n, fb) => fb }
-  const single = M.notificationContent({ mode: "single", urgent: true, items: [{
+  const single = M.notificationContent({ mode: "single", urgent: true, details: true, items: [{
     key: "notif:1", kind: "review_requested", repo: "pl0xuee/kvistcode", title: "<b>Add</b> thing",
     actor: "mira", url: "https://github.com/pl0xuee/kvistcode/pull/1" }] }, tr)
   assert.equal(single.headline, "kvistcode · review_requested")
@@ -217,7 +220,7 @@ test("notificationContent single, summary and away", () => {
   assert.equal(single.url, "https://github.com/pl0xuee/kvistcode/pull/1")
   assert.ok(!single.body.includes("<"))
   assert.ok(single.body.includes("mira"))
-  const evil = M.notificationContent({ mode: "single", items: [{ key: "k:1", kind: "mention", repo: "a/b", title: "x", url: "https://evil.example" }] }, tr)
+  const evil = M.notificationContent({ mode: "single", details: true, items: [{ key: "k:1", kind: "mention", repo: "a/b", title: "x", url: "https://evil.example" }] }, tr)
   assert.equal(evil.url, "")
   const summary = M.notificationContent({ mode: "summary", total: 5, counts: { star: 3, fork: 2 } }, tr)
   assert.equal(summary.headline, "5 new things")
@@ -225,6 +228,31 @@ test("notificationContent single, summary and away", () => {
   assert.equal(summary.urgency, "normal")
   const away = M.notificationContent({ mode: "away", total: 2, counts: { mention: 2 } }, tr)
   assert.ok(away.headline.startsWith("While you were away"))
+})
+
+test("notificationContent names nothing unless details are on", () => {
+  const tr = { t: (k, fb) => fb, tn: (k, n, fb) => fb }
+  const item = { key: "notif:1", kind: "review_requested", repo: "acme/hidden", title: "Secret plan",
+    actor: "mira", detail: "private", url: "https://github.com/acme/hidden/pull/1" }
+  for (const data of [{ mode: "single", items: [item] }, { mode: "single", details: false, items: [item] },
+                      { mode: "single", details: "yes", items: [item] }]) {
+    const c = M.notificationContent(data, tr)
+    assert.equal(c.headline, "review_requested")
+    assert.equal(c.body, "Open Pingarchy to see it")
+    for (const s of ["hidden", "Secret", "mira", "private"]) assert.ok(!(c.headline + c.body).includes(s), s)
+    // the buttons still act on the item
+    assert.equal(c.key, "notif:1")
+    assert.equal(c.url, "https://github.com/acme/hidden/pull/1")
+  }
+  const urgent = M.notificationContent({ mode: "single", urgent: true, items: [{ key: "ci:1", kind: "security_alert" }] }, tr)
+  assert.equal(urgent.urgency, "critical")
+  // system notices name nothing private and keep their text
+  const sys = M.notificationContent({ mode: "single", items: [{ key: "system:signed_out", kind: "system",
+    title: "Signed out of GitHub", url: "https://github.com/login" }] }, tr)
+  assert.equal(sys.body, "Signed out of GitHub")
+  const on = M.notificationContent({ mode: "single", details: true, items: [item] }, tr)
+  assert.equal(on.headline, "hidden · review_requested")
+  assert.ok(on.body.includes("Secret plan"))
 })
 
 test("sparkPoints spans the box", () => {

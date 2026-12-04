@@ -58,6 +58,9 @@ Item {
     r.push({ type: "toggle", key: "desktopNotifications", value: setting("desktopNotifications", true) !== false,
              title: t("settings.desktop", "Desktop notifications"),
              subtitle: t("settings.desktopHelp", "Pop-ups for anything set to Notify") })
+    r.push({ type: "toggle", key: "notificationDetails", value: setting("notificationDetails", false) === true,
+             title: t("settings.details", "Show details in notifications"),
+             subtitle: t("settings.detailsHelp", "Repository, title and person on pop-ups") })
     r.push({ type: "toggle", key: "showBadgeCount", value: setting("showBadgeCount", true) !== false,
              title: t("settings.badge", "Count on the bar icon") })
     r.push({ type: "toggle", key: "hideWhenIdle", value: setting("hideWhenIdle", false) === true,

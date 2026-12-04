@@ -164,6 +164,19 @@ def make_item(kind, key, repo="", number=0, title="", actor="", detail="", url="
     }
 
 
+# What a desktop card may carry by default: the kind (its wording), and the
+# key, url and version its buttons act on. The shell keeps those behind a
+# random token and never shows them. System items (signed out, missing scope)
+# name nothing private and keep their text.
+CARD_FIELDS = ("key", "kind", "group", "url", "updatedAt", "severity")
+
+
+def _card_item(item: dict) -> dict:
+    if item.get("kind") == "system":
+        return dict(item)
+    return {k: item[k] for k in CARD_FIELDS if k in item}
+
+
 def _rec(item, **meta) -> dict:
     return {"item": item, "meta": meta}
 
@@ -171,7 +184,7 @@ def _rec(item, **meta) -> dict:
 class Engine:
     def __init__(self, store, client, auth, clock=time.time, localtime=time.localtime,
                  on_notify=None, on_change=None, lockout: str = "", paths=None, db_note: str = "",
-                 mono=time.monotonic, on_account_reset=None):
+                 mono=time.monotonic, on_account_reset=None, on_details_off=None):
         self.store = store
         self.client = client
         self.auth = auth
@@ -188,6 +201,8 @@ class Engine:
         self.on_change = on_change or (lambda: None)
         # called under the lock when an account change empties the store
         self.on_account_reset = on_account_reset or (lambda: None)
+        # called under the lock when the user turns notificationDetails off
+        self.on_details_off = on_details_off or (lambda: None)
         self.lockout = lockout
         self.paths = paths or {}
         self.db_note = db_note
@@ -673,8 +688,20 @@ class Engine:
         new token not checked yet). The shell keeps that login on the
         notification's buttons and sends it back with any action, so a card
         or a queued notification from before an account switch can never act
-        on the new account, and one tagged "" can't act on any."""
-        self.on_notify(dict(payload, account=self.auth.login if self.verified_account() else ""))
+        on the new account, and one tagged "" can't act on any.
+
+        Unless the user turned on notificationDetails, the items lose every
+        field that names a repository, person or title before they leave the
+        backend, so the card can only say what kind of event it was. A card
+        can outlive an account switch on screen (the notification service
+        keeps a visible card while its list is open or Do Not Disturb is on,
+        and a sender can't remove it then), so by default there is nothing of
+        the previous account on it to show."""
+        details = self.cfg["notificationDetails"] is True
+        out = dict(payload, account=self.auth.login if self.verified_account() else "", details=details)
+        if not details:
+            out["items"] = [_card_item(it) for it in payload.get("items") or []]
+        self.on_notify(out)
 
     def _housekeeping(self, now: float) -> None:
         if self.snoozed_until and now >= self.snoozed_until:
@@ -1461,9 +1488,13 @@ class Engine:
 
     def cmd_set_config(self, raw: dict) -> None:
         with self.lock:
+            had_details = self.cfg["notificationDetails"]
             self.cfg = normalize(raw)
             self._derive_cfg()
             self.started = True
+            if had_details and not self.cfg["notificationDetails"]:
+                # cards already on screen show what the user just turned off
+                self.on_details_off()
         self.wake.set()
         self.on_change()
 

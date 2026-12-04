@@ -94,12 +94,14 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(c["levels"]["review_requested"], "notify")
         self.assertIn("dependabot[bot]", c["botLogins"])
         self.assertEqual(config.normalize(None), c)
+        self.assertIs(c["notificationDetails"], False)
+        self.assertIs(config.normalize({"notificationDetails": True})["notificationDetails"], True)
         self.assertEqual(config.normalize([1, 2]), c)
 
     def test_clamping_and_defaults_for_bad_values(self):
         c = config.normalize({
             "pollIntervalSec": 5, "ciRepoActivityDays": 9999, "starDigestHours": 0,
-            "desktopNotifications": "yes", "quietHoursStart": "25:00", "quietHoursEnd": "7:00",
+            "desktopNotifications": "yes", "notificationDetails": "yes", "quietHoursStart": "25:00", "quietHoursEnd": "7:00",
             "starMode": "loud", "levels": {"comment": "notify", "star": "LOUD", "nope": "off"},
             "mutedRepos": ["a/b", "a/b", "A/B", "bad", 5, "../x"], "excludeOrgs": ["ok-org", "bad org"],
             "botLogins": ["x[bot]", "<b>"] + [f"b{i}" for i in range(80)], "unknownKey": 1,
@@ -109,6 +111,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(c["ciRepoActivityDays"], 365)
         self.assertEqual(c["starDigestHours"], 1)
         self.assertTrue(c["desktopNotifications"])
+        self.assertIs(c["notificationDetails"], False)
         self.assertEqual(c["quietHoursStart"], "22:00")
         self.assertEqual(c["quietHoursEnd"], "08:00")
         self.assertEqual(c["starMode"], "digest")

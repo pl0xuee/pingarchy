@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.18 (2026-12-04)
+
+- Notification cards no longer show anything private by default. A card says only what happened, like "Review requested" or "Checks failed", with "Open Pingarchy to see it". There's no repository, title, number or person on it, and no detail line. Omarchy keeps a card on screen while its notification list is open, and freezes it during Do Not Disturb or a fullscreen window, and a sender can't remove it then. So a card that outlives an account switch has nothing of the previous account on it. The backend removes those fields before the notification reaches the shell. Summaries still show only counts per kind. Notices about Pingarchy itself (signed out, missing scope) keep their text.
+- A new setting, **Show details in notifications** (off by default), puts the repository, title and person back on cards. Its description says such a card can keep showing them in the cases above.
+- Turning that setting off also takes down any cards still showing details, the same way an account switch does.
+
 ## 0.1.17 (2026-12-04)
 
 - Notification cards always time out on their own: after 8 seconds, or 30 for urgent ones (a failing default branch, a security alert). Urgent cards used to wait until dismissed. During Do Not Disturb or a fullscreen window, Omarchy freezes cards already on screen, so Pingarchy can't blank or close them after an account switch. Their own timeout is what removes them, so a previous account's card is gone within 30 seconds at most.

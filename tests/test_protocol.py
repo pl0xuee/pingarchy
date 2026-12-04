@@ -214,10 +214,22 @@ class NotifierTests(unittest.TestCase):
         self.assertNotIn("omarchy-exec-argv", hints)
 
 
-class CloseTests(unittest.TestCase):
-    def test_closes_only_valid_card_ids(self):
+class WithdrawTests(unittest.TestCase):
+    def test_withdraws_only_valid_card_ids(self):
         from backend import notifier
         calls = []
-        notifier.close([5, 0, -1, 2**32, 9], call=calls.append)
-        notifier.close([], call=calls.append)
+        notifier.withdraw([5, 0, -1, 2**32, 9], call=calls.append)
+        notifier.withdraw([], call=calls.append)
         self.assertEqual(calls, [[5, 9]])
+
+    def test_account_cards_stay_out_of_the_notification_history(self):
+        from backend import notifier
+        _, hints = notifier.build(validate("notify", NotifyTests().good()))
+        self.assertEqual(hints["transient"], ("b", True))
+        _, hints = notifier.build(validate("notify", NotifyTests().good(account="")))
+        self.assertNotIn("transient", hints, "a notice about no account carries no account data")
+
+    def test_a_withdrawn_card_says_nothing_and_is_not_kept(self):
+        from backend import notifier
+        self.assertEqual(notifier.NEUTRAL, "Pingarchy")
+        self.assertEqual(notifier.withdraw_hints()["transient"], ("b", True))

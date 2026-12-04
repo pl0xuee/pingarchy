@@ -574,7 +574,7 @@ class StatesAndCommands(EngineTestCase):
         self.first_sync()
         d = self.h.engine.diagnostics()
         self.assertNotIn(support.TOKEN, repr(d))
-        self.assertEqual(d["version"], "0.1.15")
+        self.assertEqual(d["version"], "0.1.16")
         self.assertIn("notifications", d["sources"])
 
 
@@ -837,12 +837,20 @@ class QueuedActions(EngineTestCase):
     def notifier_stub(self):
         from types import SimpleNamespace
         from backend.daemon import Daemon
-        shown, closed = [], []
-        stub = SimpleNamespace(engine=self.h.engine, _cards=[], MAX_CARDS=Daemon.MAX_CARDS,
-                               notify_send=lambda p: (shown.append(p["headline"]), 100 + len(shown))[1],
-                               _close_later=closed.append)
-        stub.notify = lambda account, headline="h": Daemon._notify(stub, {"headline": headline, "account": account})
+        import threading
+        shown, closed, sent = [], [], []
+
+        def send(p):
+            sent.append(p)
+            shown.append(p["headline"])
+            return p["replacesId"] or 100 + len(shown)
+        stub = SimpleNamespace(engine=self.h.engine, _cards=[], _cards_lock=threading.Lock(),
+                               MAX_CARDS=Daemon.MAX_CARDS, notify_send=send, _withdraw_later=closed.append)
+        stub.notify = lambda account, headline="h", replaces=0: Daemon._notify(
+            stub, {"headline": headline, "account": account, "replacesId": replaces})
         stub.reset = lambda: Daemon._account_reset(stub)
+        stub.closed_by_service = lambda nid: Daemon._card_closed(stub, nid)
+        stub.sent = sent
         return stub, shown, closed
 
     def test_a_notification_is_shown_only_for_the_verified_account(self):
@@ -867,12 +875,29 @@ class QueuedActions(EngineTestCase):
         stub.notify(self.ME, "a")
         stub.notify("", "signed out")
         stub.notify(self.ME, "b")
+        stub.notify(self.ME, "c")
+        stub.closed_by_service(103)  # dismissed: gone, nothing to withdraw
         AccountSwitch.switch_token(self, "someone-else")
         self.h.sync()
-        self.assertEqual(closed, [[101, 103]], "the old account's cards, not the notice")
+        self.assertEqual(closed, [[101, 104]], "the old account's open cards, not the notice")
         self.assertEqual(stub._cards, [])
         stub.notify("someone-else", "new")
-        self.assertEqual(stub._cards, [104])
+        self.assertEqual(stub._cards, [105])
+
+    def test_a_card_replaces_only_its_own_accounts_open_card(self):
+        self.first_sync()
+        stub, shown, closed = self.notifier_stub()
+        self.h.engine.on_account_reset = stub.reset
+        self.assertEqual(stub.notify(self.ME, "summary"), 101)
+        self.assertEqual(stub.notify(self.ME, "summary 2", replaces=101), 101, "its own open card")
+        self.assertEqual(stub.notify(self.ME, "x", replaces=7), 103, "not another app's card")
+        self.assertEqual(stub.notify("", "notice", replaces=101), 104, "not from a notice about no account")
+        stub.closed_by_service(103)
+        self.assertEqual(stub.notify(self.ME, "y", replaces=103), 105, "not a closed one")
+        AccountSwitch.switch_token(self, "someone-else")
+        self.h.sync()
+        self.assertEqual(stub.notify("someone-else", "new", replaces=101), 106, "not one being withdrawn")
+        self.assertEqual([p["replacesId"] for p in stub.sent], [0, 101, 0, 0, 0, 0])
 
     def hidden_rows(self):
         return {r[0]: r[1] for r in self.h.store._all("SELECT key, until FROM hidden")}

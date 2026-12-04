@@ -156,9 +156,12 @@ class Daemon:
         os.umask(0o077)
         self.stop = threading.Event()
         self.notify_send = notifier.send
-        self.notify_close = notifier.close
-        # ids of the cards shown for the current account (see _notify)
+        self.notify_withdraw = notifier.withdraw
+        # ids of the cards shown for the current account and still open
+        # (see _notify): the watcher drops the ones the service closed
         self._cards: list = []
+        self._cards_lock = threading.Lock()
+        self.notify_watch = notifier.ClosedWatcher(self._card_closed)
         self.lock_wait = lock_wait
         self.dir = fsutil.secure_dir(state_path or state_dir())
         self.log_path = os.path.join(self.dir, "daemon.log")
@@ -342,7 +345,7 @@ class Daemon:
             self.log.exception("command %s failed", cmd)
             self.emitter.send(reply_err(rid, "internal", type(err).__name__))
 
-    MAX_CARDS = 200
+    MAX_CARDS = 100
 
     def _notify(self, p: dict) -> int:
         """Show a desktop notification the shell worded, if it is still for
@@ -353,37 +356,55 @@ class Daemon:
         verified account: one already on its way when the account changed
         is refused (account_changed) and never shown. The check and the send
         happen under the lock an account change resets under, and the card's
-        id is kept, so the change closes the cards still open for the
-        previous account (_account_reset)."""
+        id is kept while it is open, so the change withdraws the previous
+        account's cards (_account_reset). Such a card is transient (see
+        notifier.build): never kept in the notification history.
+
+        `replacesId` is honoured only for one of those open cards: a card
+        replaces only Pingarchy's own card for the same account, never one
+        withdrawn at a switch, a closed one, or another app's."""
         e = self.engine
         account = p["account"]
         with e.lock:
             if account and not e.account_matches(account):
                 raise CommandError("account_changed", ACCOUNT_MSG)
+            with self._cards_lock:
+                if p["replacesId"] and not (account and p["replacesId"] in self._cards):
+                    p = dict(p, replacesId=0)
             try:
                 nid = self.notify_send(p)
             except notifier.Unavailable as err:
                 raise CommandError("notify_unavailable", str(err)) from err
             if account and nid:
-                cards = [c for c in self._cards if c != nid] + [nid]
-                self._cards = cards[-self.MAX_CARDS:]
+                with self._cards_lock:
+                    cards = [c for c in self._cards if c != nid] + [nid]
+                    self._cards = cards[-self.MAX_CARDS:]
         return nid
+
+    def _card_closed(self, nid: int) -> None:
+        """The notification service closed card `nid` (dismissed, expired,
+        or ours withdrawn): it no longer needs withdrawing."""
+        with self._cards_lock:
+            if nid in self._cards:
+                self._cards = [c for c in self._cards if c != nid]
 
     def _account_reset(self) -> None:
         """The verified account changed and its data was cleared (called by
-        the engine under its lock): close the cards still open for the
-        previous account, off this thread, so its titles stop showing."""
-        ids, self._cards = self._cards, []
+        the engine under its lock): withdraw the cards still open for the
+        previous account, off this thread, so its titles stop showing, on
+        screen or anywhere the service keeps them (notifier.withdraw)."""
+        with self._cards_lock:
+            ids, self._cards = self._cards, []
         if ids:
-            self._close_later(ids)
+            self._withdraw_later(ids)
 
-    def _close_later(self, ids: list) -> None:
+    def _withdraw_later(self, ids: list) -> None:
         def run():
             try:
-                self.notify_close(ids)
+                self.notify_withdraw(ids)
             except Exception as err:
-                self.log.info("closing the previous account's cards failed: %s", type(err).__name__)
-        threading.Thread(target=run, name="close-cards", daemon=True).start()
+                self.log.info("withdrawing the previous account's cards failed: %s", type(err).__name__)
+        threading.Thread(target=run, name="withdraw-cards", daemon=True).start()
 
     def _local_action(self, cmd: str, p: dict) -> dict:
         """Snooze or dismiss one item, or mark the activity feed seen. Only
@@ -535,6 +556,8 @@ class Daemon:
         signal.signal(signal.SIGINT, on_term)
         self.log.info("pingarchy %s starting (schema %d, pid %d)", VERSION, SCHEMA_VERSION, os.getpid())
         self.snap.start()
+        if not self.lockout:
+            self.notify_watch.start()
         threading.Thread(target=self.action_worker, name="actions", daemon=True).start()
         threading.Thread(target=self.action_reaper, name="action-reaper", daemon=True).start()
         worker = threading.Thread(target=self.worker, name="worker", daemon=True)

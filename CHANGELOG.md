@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.16 (2026-12-04)
+
+- Pingarchy's notification cards no longer stay in Omarchy's notification history. They are marked transient, so the notification center doesn't keep them or bring them back after a restart, and Do Not Disturb skips them instead of filing them. Everything stays in the panel.
+- When you switch to another GitHub account, the previous account's cards still on screen are blanked first, then closed. Closing alone left a visible card showing its text in Omarchy. Cards you already dismissed are left alone, so no blank card pops up for them.
+- A new card can only replace Pingarchy's own open card for the same account. It can no longer replace a card from before a switch, a closed one, or another app's.
+
 ## 0.1.15 (2026-12-04)
 
 - Desktop notifications belong to the GitHub account they are about. One already on its way when you switch accounts is dropped instead of shown. When the switch to another account is confirmed, the previous account's cards still on screen are closed.

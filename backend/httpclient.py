@@ -23,6 +23,7 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 
 from . import logsetup
+from .auth import fingerprint_of
 from .version import USER_AGENT
 
 API = "https://api.github.com"
@@ -71,6 +72,12 @@ class AuthFailed(ApiError):
 class TokenChanged(AuthFailed):
     """A 401 led to a different token (gh auth switch, re-login). The request
     is not retried with it: the engine first checks which account it is."""
+
+
+class AccountChanged(ApiError):
+    """A write action was queued for one verified GitHub account, but the
+    token now in use is a different (or not yet verified) one."""
+    code = "account_changed"
 
 
 class NoToken(ApiError):
@@ -388,10 +395,13 @@ class GitHubClient:
 
     # ---------------------------------------------------------- core
 
-    def _send(self, method, url, body, extra_headers):
+    def _send(self, method, url, body, extra_headers, account=None):
         token = self.auth.token()
         if not token:
             raise NoToken("no GitHub token")
+        if account is not None and fingerprint_of(token) != account:
+            # checked against the very token that goes into the header below
+            raise AccountChanged("the GitHub account changed; the action was not sent")
         headers = {
             "Authorization": "Bearer " + token,
             "User-Agent": USER_AGENT,
@@ -411,11 +421,13 @@ class GitHubClient:
             raise ApiError(f"network error: {type(e).__name__}") from None
 
     def request(self, method: str, url: str, json_body=None, conditional: bool = False,
-                defer_cache: bool = False) -> Response:
+                defer_cache: bool = False, account: str | None = None) -> Response:
         """defer_cache: do not store a fresh 200 in http_cache; the caller
         commits it with commit_cache() once the whole multi-request fetch
         succeeded, so a later failure cannot leave a validator behind that
-        answers 304 for data that was never stored."""
+        answers 304 for data that was never stored.
+        account: token fingerprint the request is bound to. If the token in
+        use is not that one, nothing is sent (AccountChanged)."""
         if not url.startswith("https://"):
             url = API + url
         if not is_api_url(url):
@@ -440,7 +452,7 @@ class GitHubClient:
             else:
                 cached = None
 
-        res = self._send(method, url, body, extra)
+        res = self._send(method, url, body, extra, account)
         if res.status == 401:
             self.log.info("401 from GitHub; re-reading token")
             before = self.auth.fingerprint()
@@ -450,7 +462,7 @@ class GitHubClient:
                 raise AuthFailed("GitHub rejected the token", 401)
             if self.auth.fingerprint() != before:
                 raise TokenChanged("the GitHub token changed", 401)
-            res = self._send(method, url, body, extra)
+            res = self._send(method, url, body, extra, account)
             if res.status == 401:
                 self.auth.mark_rejected()
                 raise AuthFailed("GitHub rejected the token", 401)
@@ -470,7 +482,8 @@ class GitHubClient:
         if st == 304:
             if cached is None:
                 # 304 without our validators: retry unconditionally once
-                return self.request(method, url, json_body, conditional=False, defer_cache=defer_cache)
+                return self.request(method, url, json_body, conditional=False, defer_cache=defer_cache,
+                                    account=account)
             raw = cached["body"]
             return Response(304, self._parse(raw), h, not_modified=True, body=raw)
         if 200 <= st < 300:

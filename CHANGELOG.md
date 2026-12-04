@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.4 (2026-12-04)
+
+- Every GitHub write action (mark read, mark all read, mute, re-run, approve) is bound to the account that was verified when you clicked it. If `gh` switches to another account before the action runs, it is dropped and never reaches the other account. Until a new account has been verified, actions are refused, and nothing changes locally either.
+- Actions only work on items that belong to the current account. A stale panel entry, or a desktop notification from before a switch, can't mark, mute, re-run or approve anything on the new account.
+- The buttons on desktop notifications, including a summary's Mark all read, only act for the account they were shown for.
+
 ## 0.1.3 (2026-12-03)
 
 - Desktop notifications go straight to the notification service over D-Bus. Repository names and issue and PR titles no longer appear on a command line, where other local users could read them. The Open and Mark read buttons pass a random one-time token instead of the item, and the backend accepts only `omarchy-shell` actions it built itself.

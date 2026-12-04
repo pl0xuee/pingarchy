@@ -407,7 +407,11 @@ Item {
   // The card's buttons run `omarchy-shell pl0xuee.pingarchy <method> <token>`,
   // and that command line is public. So they carry a random token, never the
   // item key (which names the repository); this maps the token back.
+  // Each token also remembers the account it was shown for: after a switch
+  // to another GitHub account the old cards' buttons do nothing.
   property var _notifyTokens: ({})
+  readonly property string _accountLogin: String(auth.login || "").toLowerCase()
+  on_AccountLoginChanged: { _notifyTokens = ({}); _summaryId = "" }
 
   function _queueNotification(data) {
     if (!data || typeof data !== "object") return
@@ -423,7 +427,7 @@ Item {
     var token = ""
     for (var i = 0; i < 4; i++) token += Math.floor(Math.random() * 0x100000000).toString(16).padStart(8, "0")
     var tokens = Object.assign({}, _notifyTokens)
-    tokens[token] = { key: key, url: url }
+    tokens[token] = { key: key, url: url, login: _accountLogin }
     var all = Object.keys(tokens)
     if (all.length > 200) delete tokens[all[0]]
     _notifyTokens = tokens
@@ -450,7 +454,7 @@ Item {
     } else {
       params.actions = [
         { label: strings.t("notify.openPanel", "Open panel"), argv: ["omarchy-shell", "shell", "summon", Model.PLUGIN_ID] },
-        { label: strings.t("notify.markAllRead", "Mark all read"), argv: ["omarchy-shell", Model.PLUGIN_ID, "markAllRead"] }
+        { label: strings.t("notify.markAllRead", "Mark all read"), argv: ["omarchy-shell", Model.PLUGIN_ID, "markSummaryRead", _newToken("summary", "")] }
       ]
     }
     _notifyBusy = true
@@ -462,6 +466,10 @@ Item {
     }, 10000)
   }
   onBackendReadyChanged: if (backendReady) Qt.callLater(root._drainNotifications)
+
+  function _tokenValid(tok) {
+    return !!tok && tok.login !== "" && tok.login === _accountLogin
+  }
 
   // --------------------------------------------------------------- IPC
   // One target for the whole shell (the service exists once), so it works
@@ -476,6 +484,7 @@ Item {
     function openItem(ref: string): string {
       var r = String(ref || "")
       var tok = root._notifyTokens[r]
+      if (/^[0-9a-f]{32}$/.test(r) && !root._tokenValid(tok)) { Qt.openUrlExternally(Model.NOTIFICATIONS_URL); return "gone" }
       var k = tok ? tok.key : r
       var item = root.findItem(k)
       if (item) { root.openItem(item); return "ok" }
@@ -486,6 +495,7 @@ Item {
     function markRead(ref: string): string {
       var r = String(ref || "")
       var tok = root._notifyTokens[r]
+      if (/^[0-9a-f]{32}$/.test(r) && !root._tokenValid(tok)) return "gone"
       var k = tok ? tok.key : r
       if (k.length === 0 || k.length > 200) return "bad key"
       var item = root.findItem(k)
@@ -495,6 +505,13 @@ Item {
       return "ok"
     }
     function markAllRead(): string { root.markAllRead(); return "ok" }
+    // The summary card's button: only for the account the summary was about.
+    function markSummaryRead(ref: string): string {
+      var tok = root._notifyTokens[String(ref || "")]
+      if (!root._tokenValid(tok) || tok.key !== "summary") return "gone"
+      root.markAllRead()
+      return "ok"
+    }
     function refresh(): string { root.refresh(true); return "ok" }
     function snoozeAll(minutes: int): string {
       var m = Math.max(0, Math.min(10080, Number(minutes) | 0))

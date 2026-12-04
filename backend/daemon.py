@@ -52,6 +52,8 @@ LOCK_WAIT_S = 4.0
 LOCK_RETRY_S = 3.0
 WORKER_ERROR_SLEEP = 2.0
 REMOTE = frozenset({"mark_read", "mark_all_read", "mute_thread", "rerun_failed", "approve_run"})
+ACCOUNT_ACTIONS = REMOTE  # GitHub write actions, each bound to the verified account
+ACCOUNT_MSG = "Checking which GitHub account is signed in; try again in a moment"
 
 
 def install_excepthook(log) -> None:
@@ -279,28 +281,8 @@ class Daemon:
                     data = {"id": self.notify_send(p)}
                 except notifier.Unavailable as err:
                     raise CommandError("notify_unavailable", str(err)) from err
-            elif cmd == "mark_read":
-                tid = e.local_mark_read(p["key"])
-                if tid:
-                    self.actions.put((rid, lambda: e.remote_mark_read(tid), {}))
-                    return
-            elif cmd == "mute_thread":
-                tid = e.thread_id_of(p["key"])
-                if not tid:
-                    raise CommandError("bad_params", "'key' is not a notification thread")
-                e.local_mark_read(p["key"])
-                self.actions.put((rid, lambda: e.remote_mute(tid), {}))
-                return
-            elif cmd == "mark_all_read":
-                newest = e.local_mark_all_read()
-                if newest:
-                    self.actions.put((rid, lambda: e.remote_mark_all_read(newest), {}))
-                    return
-            elif cmd == "rerun_failed":
-                self.actions.put((rid, lambda: e.remote_rerun(p["repo"], p["runId"]), {}))
-                return
-            elif cmd == "approve_run":
-                self.actions.put((rid, lambda: e.remote_approve(p["repo"], p["runId"]), {}))
+            elif cmd in ACCOUNT_ACTIONS:
+                self._queue_action(rid, cmd, p)
                 return
             self.emitter.send(reply_ok(rid, data))
         except CommandError as err:
@@ -308,6 +290,46 @@ class Daemon:
         except Exception as err:
             self.log.exception("command %s failed", cmd)
             self.emitter.send(reply_err(rid, "internal", type(err).__name__))
+
+    def _queue_action(self, rid, cmd: str, p: dict) -> None:
+        """Queue a GitHub write action, bound to the account verified right
+        now. The client sends it only with that same token, so if the token
+        switches to another account before the action runs, it is dropped
+        (account_changed) instead of reaching the wrong account. Items must
+        belong to the current account too: a stale panel entry or desktop
+        notification from before a switch is refused."""
+        e = self.engine
+        tid = e.thread_id_of(p["key"]) if cmd in ("mark_read", "mute_thread") else 0
+        if cmd == "mute_thread" and not tid:
+            raise CommandError("bad_params", "'key' is not a notification thread")
+        if cmd == "mark_read" and not tid:
+            e.local_mark_read(p["key"])  # not a GitHub thread: nothing to send
+            self.emitter.send(reply_ok(rid, {}))
+            return
+        account = e.verified_account()
+        if not account:
+            raise CommandError("account_changed", ACCOUNT_MSG)
+        if tid:
+            if not e.known_thread(tid):
+                raise CommandError("not_found", "that notification is not in this account's inbox")
+            e.local_mark_read(p["key"])
+            fn = (lambda: e.remote_mute(tid, account)) if cmd == "mute_thread" else (
+                lambda: e.remote_mark_read(tid, account))
+        elif cmd == "mark_all_read":
+            newest = e.local_mark_all_read()
+            if not newest:
+                self.emitter.send(reply_ok(rid, {}))
+                return
+            fn = lambda: e.remote_mark_all_read(newest, account)  # noqa: E731
+        else:
+            approve = cmd == "approve_run"
+            repo = e.known_run(p["repo"], p["runId"], approve)
+            if not repo:
+                raise CommandError("not_found", "that run is not one of this account's CI items")
+            run_id = p["runId"]
+            fn = (lambda: e.remote_approve(repo, run_id, account)) if approve else (
+                lambda: e.remote_rerun(repo, run_id, account))
+        self.actions.put((rid, fn, {}))
 
     def read_loop(self) -> None:
         stdin = sys.stdin.buffer

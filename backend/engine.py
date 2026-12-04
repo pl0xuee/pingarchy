@@ -181,6 +181,9 @@ class Engine:
 
         self.last_token_check = 0.0
         self.account_retry_at = 0.0
+        # fingerprint of the token whose GitHub account the stored data
+        # belongs to; write actions are bound to it (see verified_account)
+        self.verified_fp = str(store.kv_get("token_fp", "") or "")
         self._load_state()
 
     def _load_state(self) -> None:
@@ -553,6 +556,7 @@ class Engine:
             self._reset_account()
         self._set_viewer(login, str(data.get("avatar_url") or ""))
         self.store.kv_set("token_fp", fp)
+        self.verified_fp = fp
         if self.offline:
             self.offline = False
             self.offline_error = ""
@@ -1505,24 +1509,57 @@ class Engine:
         self.on_change()
         return newest or None
 
-    def remote_mark_read(self, thread_id: int) -> None:
-        self.client.request("PATCH", f"{API}/notifications/threads/{thread_id}")
+    # Write actions. Each is bound to the account verified when it was
+    # requested (verified_account); the client refuses to send it with any
+    # other token, so a queued action never reaches a switched account.
 
-    def remote_mark_all_read(self, last_read_at: str) -> None:
-        self.client.request("PUT", f"{API}/notifications", {"last_read_at": last_read_at, "read": True})
+    def verified_account(self) -> str:
+        """Fingerprint of the current token if it is the one whose account
+        was verified with GET /user, else "" (no token, or a new token whose
+        account has not been checked yet)."""
+        fp = self.auth.fingerprint()
+        return fp if fp and fp == self.verified_fp else ""
+
+    def known_thread(self, thread_id: int) -> bool:
+        """thread_id is one of the current account's notification threads."""
+        with self.lock:
+            return (f"notif:{thread_id}" in self.notif_recs
+                    or any(valid_id(t.get("id")) == thread_id for t in self.threads))
+
+    def known_run(self, repo: str, run_id: int, approve: bool) -> str:
+        """The repo name as stored if run_id is a current CI item there that
+        offers this action, else ""."""
+        flag = "canApprove" if approve else "canRerun"
+        with self.lock:
+            for name, recs in self.ci_recs.items():
+                if name.lower() != repo.lower():
+                    continue
+                for r in recs.values():
+                    it = r["item"]
+                    if it.get("runId") == run_id and it.get(flag):
+                        return name
+        return ""
+
+    def remote_mark_read(self, thread_id: int, account: str) -> None:
+        self.client.request("PATCH", f"{API}/notifications/threads/{thread_id}", account=account)
+
+    def remote_mark_all_read(self, last_read_at: str, account: str) -> None:
+        self.client.request("PUT", f"{API}/notifications", {"last_read_at": last_read_at, "read": True},
+                            account=account)
         self.src["notifications"].forced = True
         self.wake.set()
 
-    def remote_mute(self, thread_id: int) -> None:
-        self.client.request("PUT", f"{API}/notifications/threads/{thread_id}/subscription", {"ignored": True})
-        self.client.request("PATCH", f"{API}/notifications/threads/{thread_id}")
+    def remote_mute(self, thread_id: int, account: str) -> None:
+        self.client.request("PUT", f"{API}/notifications/threads/{thread_id}/subscription", {"ignored": True},
+                            account=account)
+        self.client.request("PATCH", f"{API}/notifications/threads/{thread_id}", account=account)
 
-    def remote_rerun(self, repo: str, run_id: int) -> None:
-        self.client.request("POST", f"{API}/repos/{repo}/actions/runs/{run_id}/rerun-failed-jobs")
+    def remote_rerun(self, repo: str, run_id: int, account: str) -> None:
+        self.client.request("POST", f"{API}/repos/{repo}/actions/runs/{run_id}/rerun-failed-jobs", account=account)
         self._poll_repo_soon(repo)
 
-    def remote_approve(self, repo: str, run_id: int) -> None:
-        self.client.request("POST", f"{API}/repos/{repo}/actions/runs/{run_id}/approve")
+    def remote_approve(self, repo: str, run_id: int, account: str) -> None:
+        self.client.request("POST", f"{API}/repos/{repo}/actions/runs/{run_id}/approve", account=account)
         self._poll_repo_soon(repo)
 
     def _poll_repo_soon(self, repo: str) -> None:

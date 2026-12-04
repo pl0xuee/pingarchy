@@ -30,6 +30,10 @@ def _valid_token(tok) -> bool:
     )
 
 
+def fingerprint_of(tok: str | None) -> str:
+    return hashlib.sha256(tok.encode("utf-8")).hexdigest()[:16] if tok else ""
+
+
 def find_gh() -> str | None:
     found = shutil.which("gh")
     if found:
@@ -148,9 +152,7 @@ class Auth:
         """Short hash of the current token (never the token itself), used to
         notice that the account behind it may have changed."""
         with self.lock:
-            if not self._token:
-                return ""
-            return hashlib.sha256(self._token.encode("utf-8")).hexdigest()[:16]
+            return fingerprint_of(self._token)
 
     def mark_ok(self) -> None:
         with self.lock:

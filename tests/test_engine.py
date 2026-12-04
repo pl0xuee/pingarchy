@@ -3,6 +3,7 @@ import unittest
 import support
 from support import Harness, iso, ok, run, thread
 from backend import engine as engine_mod
+from backend import httpclient
 from backend.protocol import CommandError
 
 
@@ -566,7 +567,7 @@ class StatesAndCommands(EngineTestCase):
         self.first_sync()
         d = self.h.engine.diagnostics()
         self.assertNotIn(support.TOKEN, repr(d))
-        self.assertEqual(d["version"], "0.1.3")
+        self.assertEqual(d["version"], "0.1.4")
         self.assertIn("notifications", d["sources"])
 
 
@@ -623,3 +624,127 @@ class AccountSwitch(EngineTestCase):
         self.h.sync()
         self.assertEqual(len(self.h.transport.calls), n + 1, "no retry before ACCOUNT_RETRY")
         self.assertEqual(self.h.engine.next_wake_in(), engine_mod.MAX_WAKE, "does not spin")
+
+    # ------------------------------------------- write actions and the account
+
+    def writes(self, since):
+        return [c for c in self.h.transport.calls[since:] if c["method"] != "GET"]
+
+    def test_queued_action_is_not_sent_after_a_switch(self):
+        self.first_sync()
+        e = self.h.engine
+        account = e.verified_account()
+        self.assertTrue(account)
+        # gh switches accounts after the action was queued, before it runs
+        self.h.auth.providers = [("env", lambda: self.OTHER)]
+        self.h.auth.load()
+        self.assertEqual(e.verified_account(), "", "new token not verified yet")
+        n = len(self.h.transport.calls)
+        for action in (lambda: e.remote_mark_all_read("2026-01-01T00:00:00Z", account),
+                       lambda: e.remote_mark_read(9000000001, account),
+                       lambda: e.remote_mute(9000000001, account),
+                       lambda: e.remote_rerun("pl0xuee/kvistcode", 7000000002, account),
+                       lambda: e.remote_approve("pl0xuee/kvistcode", 7000000002, account)):
+            with self.assertRaises(httpclient.AccountChanged):
+                action()
+        self.assertEqual(self.h.transport.calls[n:], [], "nothing reached GitHub")
+
+    def test_bound_action_still_sent_with_the_same_account(self):
+        self.first_sync()
+        e = self.h.engine
+        n = len(self.h.transport.calls)
+        try:
+            e.remote_mark_read(9000000001, e.verified_account())
+        except httpclient.ApiError:
+            pass  # the fixture has no route for it; only the request matters
+        self.assertEqual([c["url"] for c in self.writes(n)],
+                         [engine_mod.API + "/notifications/threads/9000000001"])
+
+    def test_new_account_is_verified_before_actions(self):
+        self.first_sync()
+        old = self.h.engine.verified_account()
+        self.switch_token("someone-else")
+        self.h.auth.load()
+        self.assertEqual(self.h.engine.verified_account(), "")
+        self.h.sync()
+        new = self.h.engine.verified_account()
+        self.assertTrue(new)
+        self.assertNotEqual(new, old)
+
+    def test_old_accounts_items_are_not_known_after_a_switch(self):
+        self.first_sync()
+        e = self.h.engine
+        self.assertTrue(e.known_thread(9000000001))
+        self.assertFalse(e.known_thread(9000000999))
+        self.switch_token("someone-else")
+        self.h.data["notifications"] = []
+        self.h.transport.set_routes(
+            [r for r in support.routes_from(self.h.data) if r.get("path") != "/user"]
+            + [{"method": "GET", "path": "/user", "responses": [ok({"login": "someone-else", "avatar_url": ""})]}])
+        self.h.sync()
+        self.assertFalse(e.known_thread(9000000001))
+
+    def test_known_run_matches_the_offered_action(self):
+        self.first_sync()
+        self.h.set_data(lambda d: d["runs"]["pl0xuee/kvistcode"].update(
+            workflow_runs=[run(7000000002, updated=iso(self.h.clock() - 600), number=41)]))
+        self.h.sync()
+        e = self.h.engine
+        self.assertEqual(e.known_run("PL0XUEE/kvistcode", 7000000002, approve=False), "pl0xuee/kvistcode")
+        self.assertEqual(e.known_run("pl0xuee/kvistcode", 7000000002, approve=True), "", "not an approval")
+        self.assertEqual(e.known_run("pl0xuee/kvistcode", 7000000003, approve=False), "")
+        self.assertEqual(e.known_run("someone/else", 7000000002, approve=False), "")
+
+
+class QueuedActions(EngineTestCase):
+    """daemon.Daemon._queue_action: binding at the moment a command arrives."""
+
+    def queue(self, cmd, params):
+        import queue as queue_mod
+        from types import SimpleNamespace
+        from backend.daemon import Daemon
+        sent = []
+        stub = SimpleNamespace(engine=self.h.engine, actions=queue_mod.Queue(),
+                               emitter=SimpleNamespace(send=sent.append))
+        Daemon._queue_action(stub, 1, cmd, params)
+        return stub.actions, sent
+
+    def test_refused_until_the_account_is_verified(self):
+        self.first_sync()
+        self.h.auth.providers = [("env", lambda: AccountSwitch.OTHER)]
+        self.h.auth.load()
+        for cmd, params in (("mark_all_read", {}), ("mark_read", {"key": "notif:9000000001"}),
+                            ("rerun_failed", {"repo": "pl0xuee/kvistcode", "runId": 7000000002})):
+            with self.assertRaises(CommandError) as cm:
+                self.queue(cmd, params)
+            self.assertEqual(cm.exception.code, "account_changed", cmd)
+        self.assertNotIn("notif:9000000001", [r[0] for r in self.h.store._all("SELECT key FROM hidden")],
+                         "a refused action changes nothing locally")
+
+    def test_unknown_items_are_refused(self):
+        self.first_sync()
+        with self.assertRaises(CommandError) as cm:
+            self.queue("mark_read", {"key": "notif:9000000999"})
+        self.assertEqual(cm.exception.code, "not_found")
+        with self.assertRaises(CommandError) as cm:
+            self.queue("approve_run", {"repo": "pl0xuee/kvistcode", "runId": 7000000002})
+        self.assertEqual(cm.exception.code, "not_found")
+
+    def test_local_only_mark_read_needs_no_account(self):
+        self.first_sync()
+        self.h.auth.providers = [("env", lambda: AccountSwitch.OTHER)]
+        self.h.auth.load()
+        actions, sent = self.queue("mark_read", {"key": "run:123"})
+        self.assertTrue(actions.empty())
+        self.assertTrue(sent and sent[0]["ok"])
+
+    def test_queued_job_is_bound_to_the_account_at_queue_time(self):
+        self.first_sync()
+        actions, _ = self.queue("mark_all_read", {})
+        _, fn, _ = actions.get_nowait()
+        self.h.auth.providers = [("env", lambda: AccountSwitch.OTHER)]
+        self.h.auth.load()
+        n = len(self.h.transport.calls)
+        with self.assertRaises(httpclient.AccountChanged):
+            fn()
+        self.assertEqual(self.h.transport.calls[n:], [])

@@ -235,7 +235,8 @@ Decisions the backend made where the spec above left room. None of them change a
 - `mute_thread` on a key that is not a notification thread replies `bad_params`.
 - `refresh` replies `{"queued": true}`. While the client is blocked by `Retry-After`/rate-limit reset it replies `ok:false, code:"rate_limited"`.
 - In a locked-out second instance (see below), remote commands reply `code:"busy"`. Local commands still answer.
-- Error codes besides the ones above: `github_error`, `offline`, `signed_out`, `no_token`, `forbidden`, `not_found`, `server_error`, `bad_response` (from remote commands).
+- Remote commands are bound to the GitHub account verified when they arrive (the fingerprint of the token that `GET /user` confirmed). If the token changed and its account is not verified yet, they reply `code:"account_changed"` and change nothing. A queued call is sent only with that same token: if `gh` switches accounts before it runs, it replies `code:"account_changed"` and nothing reaches GitHub. `mark_read` / `mute_thread` on a thread, and `rerun_failed` / `approve_run` on a run, that is not one of the current account's items reply `code:"not_found"`. `mark_read` on a non-thread item only hides it locally and needs no account.
+- Error codes besides the ones above: `github_error`, `offline`, `signed_out`, `no_token`, `account_changed`, `forbidden`, `not_found`, `server_error`, `bad_response` (from remote commands).
 
 **Snapshot and sync state**
 - Items whose level is `off` are left out of the lists entirely (and do not count).

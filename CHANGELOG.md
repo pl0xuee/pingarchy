@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.12 (2026-12-04)
+
+- An action's deadline and the shutdown check now run at the last moment before each send. That is after the token has been read, so a write that waited on a token reload stops there instead of going out late. It runs again inside the connection once DNS, TCP and TLS are done, right before the first byte of the request is written.
+- Reloading the GitHub token (`gh auth token`, up to 10 seconds) no longer blocks other requests. They keep using the current token, and the new one is swapped in once it is read.
+
 ## 0.1.11 (2026-12-04)
 
 - An action's deadline is checked before every send to GitHub, not only the first. If GitHub answers a write with 401, Pingarchy re-reads the token and may send it once more. That second send now also stops if the deadline has passed or the backend is stopping. The same applies to the other re-send (a 304 answered without a cached copy).

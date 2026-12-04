@@ -574,7 +574,7 @@ class StatesAndCommands(EngineTestCase):
         self.first_sync()
         d = self.h.engine.diagnostics()
         self.assertNotIn(support.TOKEN, repr(d))
-        self.assertEqual(d["version"], "0.1.11")
+        self.assertEqual(d["version"], "0.1.12")
         self.assertIn("notifications", d["sources"])
 
 
@@ -1089,6 +1089,27 @@ class QueuedActions(EngineTestCase):
         with self.assertRaises(engine_mod.Expired):
             fn()
         self.assertEqual([c["method"] for c in self.h.transport.calls[n:]], ["GET", "POST"], "not sent again")
+
+    def test_a_write_held_up_reading_the_token_is_not_sent_late(self):
+        self.first_sync()
+        self.accept_patches()
+        serve_thread(self.h, 9000000001)
+        actions, _ = self.queue("mark_read", {"key": "notif:9000000001", "seen": self.t_ms(9000000001)})
+        fn = actions.get_nowait().fn
+        auth = self.h.engine.client.auth
+        real = auth.token
+        reads = []
+
+        def token():  # the second read (for the PATCH) waits past the window
+            reads.append(1)
+            if len(reads) == 2:
+                self.h.clock.advance(daemon_mod.ACTION_WINDOW_S)
+            return real()
+        auth.token = token
+        n = len(self.h.transport.calls)
+        with self.assertRaises(engine_mod.Expired):
+            fn()
+        self.assertEqual([c["method"] for c in self.h.transport.calls[n:]], ["GET"], "the PATCH never left")
 
     def test_writes_stop_when_the_backend_stops(self):
         self.first_sync()

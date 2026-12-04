@@ -92,6 +92,9 @@ class Auth:
         self.providers = providers or [("gh", token_from_gh), ("env", token_from_env)]
         self.clock = clock
         self.lock = threading.RLock()
+        # one reload at a time; the providers run under this, not under
+        # `lock`, so reading the token never waits on `gh auth token`
+        self._load_lock = threading.Lock()
         self._token: str | None = None
         # tokens GitHub refused -> when (memory only); one per provider at most
         self._rejected: dict[str, float] = {}
@@ -104,8 +107,12 @@ class Auth:
         self.missing: dict[str, str] = {}  # feature -> scope
 
     def load(self) -> bool:
-        """(Re-)read a token. Returns True if a usable token is available."""
-        with self.lock:
+        """(Re-)read a token. Returns True if a usable token is available.
+
+        The providers (`gh auth token` is a subprocess, up to 10 s) run
+        outside `lock`: requests keep reading the current token meanwhile
+        instead of waiting, and the new one is swapped in under the lock."""
+        with self._load_lock:
             refused_source = ""
             for source, fn in self.providers:
                 try:
@@ -113,8 +120,10 @@ class Auth:
                 except Exception as e:  # provider bugs must never kill the daemon
                     logsetup.get().warning("token provider %s failed: %s", source, logsetup.scrub(e))
                     tok = None
-                if tok:
-                    logsetup.register_secret(tok)
+                if not tok:
+                    continue
+                logsetup.register_secret(tok)
+                with self.lock:
                     if tok in self._rejected:
                         if self.clock() - self._rejected[tok] < REJECT_RETRY_S:
                             # same token GitHub refused moments ago: a later
@@ -131,14 +140,15 @@ class Auth:
                     if self.state in ("checking", "no_token", "signed_out"):
                         self.state = "checking"
                     return True
-            self._token = None
-            if refused_source:
-                self.state = "signed_out"
-                self.source = refused_source
-            else:
-                self.source = ""
-                self.state = "no_token"
-            return False
+            with self.lock:
+                self._token = None
+                if refused_source:
+                    self.state = "signed_out"
+                    self.source = refused_source
+                else:
+                    self.source = ""
+                    self.state = "no_token"
+                return False
 
     def token(self) -> str | None:
         with self.lock:

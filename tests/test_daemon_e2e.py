@@ -144,7 +144,7 @@ class DaemonE2E(unittest.TestCase):
         rid = p.send("hello", {"protocol": 1})
         r = p.reply(rid, seen=seen)
         self.assertTrue(r["ok"])
-        self.assertEqual(r["data"], {"protocol": 1, "version": "0.1.11"})
+        self.assertEqual(r["data"], {"protocol": 1, "version": "0.1.12"})
         p.wait_for(lambda m: m.get("type") == "snapshot", seen=seen)
         rid = p.send("set_config", {"config": {}})
         self.assertTrue(p.reply(rid, seen=seen)["ok"])

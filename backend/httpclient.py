@@ -202,11 +202,24 @@ def _create_tracked_connection(*args, **kwargs):
 
 
 class _TrackedHTTPSConnection(http.client.HTTPSConnection):
-    """Hands its raw socket to the current request's watchdog."""
+    """Hands its raw socket to the current request's watchdog, and asks the
+    request's guard once more after connecting (DNS, TCP, TLS can take a
+    while), right before the first byte of the request is written."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._create_connection = _create_tracked_connection
+        self._guarded = False
+
+    def send(self, data):
+        if not self._guarded:
+            if self.sock is None and self.auto_open:
+                self.connect()
+            guard = getattr(_conn_local, "guard", None)
+            if guard is not None:
+                guard()  # may refuse (raise): nothing has been written yet
+            self._guarded = True
+        super().send(data)
 
 
 class _HTTPSHandler(urllib.request.HTTPSHandler):
@@ -421,8 +434,6 @@ class GitHubClient:
     # ---------------------------------------------------------- core
 
     def _send(self, method, url, body, extra_headers, account=None, guard=None):
-        if guard is not None:
-            guard()  # may refuse (raise): runs before every send, re-sends included
         token = self.auth.token()
         if not token:
             raise NoToken("no GitHub token")
@@ -438,14 +449,24 @@ class GitHubClient:
         if body is not None:
             headers["Content-Type"] = "application/json"
         headers.update(extra_headers)
+        if guard is not None:
+            # After everything that can wait (the token read above): it may
+            # refuse (raise), on every send and re-send. The connection asks
+            # it again once connected, right before writing the request.
+            guard()
+        _conn_local.guard = guard  # asked again once connected (_TrackedHTTPSConnection)
         try:
             return self.transport.request(method, url, headers, body, TIMEOUT)
+        except ApiError:
+            raise  # the guard refused
         except TransportError as e:
             if e.kind == "offline":
                 raise Offline(str(e)) from None
             raise ApiError(f"network error: {e}") from None
         except Exception as e:  # defensive: never leak exception text with secrets
             raise ApiError(f"network error: {type(e).__name__}") from None
+        finally:
+            _conn_local.guard = None
 
     def request(self, method: str, url: str, json_body=None, conditional: bool = False,
                 defer_cache: bool = False, account: str | None = None, guard=None) -> Response:

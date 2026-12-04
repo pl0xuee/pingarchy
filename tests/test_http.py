@@ -82,7 +82,7 @@ class ConditionalTests(unittest.TestCase):
         c, t, auth, *_ = make(routes)
         c.get(API + "/notifications?all=false")
         h = t.calls[0]["headers"]
-        self.assertEqual(h["User-Agent"], "pingarchy/0.1.11")
+        self.assertEqual(h["User-Agent"], "pingarchy/0.1.12")
         self.assertEqual(h["Accept"], "application/vnd.github+json")
         self.assertEqual(h["X-GitHub-Api-Version"], "2022-11-28")
         self.assertEqual(h["Authorization"], "Bearer " + support.TOKEN)
@@ -195,6 +195,61 @@ class AuthTests(unittest.TestCase):
         with self.assertRaises(refused):
             c.request("GET", URL, conditional=True, guard=guard)
         self.assertEqual(len(t.calls), 1)
+
+    def test_the_guard_runs_last_after_the_token_read(self):
+        routes = [route([{"status": 204, "headers": {}, "json": None}], path="/repos/o/r/actions/runs/1/approve",
+                        method="POST")]
+        c, t, auth, *_ = make(routes)
+        order = []
+        real_token, real_request = auth.token, t.request
+        auth.token = lambda: (order.append("token"), real_token())[1]
+        t.request = lambda *a, **k: (order.append("send"), real_request(*a, **k))[1]
+        c.request("POST", API + "/repos/o/r/actions/runs/1/approve", guard=lambda: order.append("guard"))
+        self.assertEqual(order, ["token", "guard", "send"])
+
+    def test_a_token_reload_does_not_hold_up_token_reads(self):
+        import threading
+        read = []
+
+        def provider():
+            # gh auth token is still running: another thread reads the token
+            th = threading.Thread(target=lambda: read.append(auth.token()))
+            th.start()
+            th.join(2.0)
+            return "ghp_secondTOKENbbbbbbbbbbbbbbbbbb"
+        c, t, auth, *_ = make([])
+        auth.providers = [("gh", provider)]
+        auth.load()
+        self.assertEqual(len(read), 1, "the read did not wait for the reload")
+        self.assertEqual(auth.token(), "ghp_secondTOKENbbbbbbbbbbbbbbbbbb")
+
+    def test_the_guard_is_asked_again_once_connected_before_any_byte(self):
+        class Sock:
+            def __init__(self):
+                self.sent = []
+
+            def sendall(self, data):
+                self.sent.append(data)
+
+        class Late(httpclient.ApiError):
+            pass
+
+        def refuse():
+            raise Late("out of time")
+        for guard, expect_bytes in ((None, True), (lambda: None, True), (refuse, False)):
+            conn = httpclient._TrackedHTTPSConnection("api.github.com")
+            conn.sock = sock = Sock()  # connected (and TLS done) by now
+            httpclient._conn_local.guard = guard
+            try:
+                if expect_bytes:
+                    conn.send(b"POST /x HTTP/1.1\r\n\r\n")
+                    conn.send(b"{}")
+                else:
+                    with self.assertRaises(Late):
+                        conn.send(b"POST /x HTTP/1.1\r\n\r\n")
+            finally:
+                httpclient._conn_local.guard = None
+            self.assertEqual(bool(sock.sent), expect_bytes)
 
     def test_a_write_follows_no_redirect(self):
         import urllib.request

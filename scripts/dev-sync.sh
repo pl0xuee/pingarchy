@@ -16,7 +16,7 @@ if [[ -d "$dest/.git" && "${1:-}" != "--force" && "${2:-}" != "--force" ]]; then
 fi
 mkdir -p "$dest"
 rsync -a --delete --exclude .git --exclude design --exclude tests --exclude docs \
-  --exclude PLAN.md --exclude scripts --exclude '__pycache__' --exclude '*.pyc' \
+  --exclude scripts --exclude '__pycache__' --exclude '*.pyc' \
   --exclude '.github' "$here/" "$dest/"
 echo "installed to $dest"
 if [[ "${1:-}" == "--restart" || "${2:-}" == "--restart" ]]; then

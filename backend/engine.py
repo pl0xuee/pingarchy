@@ -67,6 +67,10 @@ FRESH_SEC = 15
 REFRESH_MIN = 30     # a non-force refresh re-polls a source at most this often
 OFFLINE_RETRY = 30
 AUTH_RETRY = 30
+# Re-read the token this often even while it works, so `gh auth switch` or a
+# sign-in to another account is noticed without waiting for a 401.
+TOKEN_RECHECK = 300
+ACCOUNT_RETRY = 60
 FLAP_SEC = 120
 CI_CAP = 60
 CI_WARM_SEC = 900    # repos pushed within ciRepoActivityDays but not the last 24 h
@@ -175,7 +179,14 @@ class Engine:
         self.last_housekeeping_day = ""
         self.src = {name: SourceState() for name in SOURCE_ORDER}
 
-        # data
+        self.last_token_check = 0.0
+        self.account_retry_at = 0.0
+        self._load_state()
+
+    def _load_state(self) -> None:
+        """In-memory data, restored from the store. Run again after an
+        account change has emptied the store."""
+        store = self.store
         self.threads: list = []
         self.notif_recs: dict = {}
         self.pr_recs: dict = {}
@@ -349,6 +360,8 @@ class Engine:
                 cands.append(b + 0.5)
             elif self.offline:
                 cands.append(self.offline_retry_at)
+            elif self.account_retry_at > now:
+                cands.append(self.account_retry_at)
             else:
                 cands += [self.due(s) for s in SOURCE_ORDER]
                 # CI flap pendings are released by the poll that re-checks
@@ -427,6 +440,14 @@ class Engine:
             return
         if self.offline and now < self.offline_retry_at:
             return
+        if now - self.last_token_check >= TOKEN_RECHECK:
+            self.last_token_check = now
+            self.auth.load()
+            if not self.auth.has_token():
+                self.on_change()
+                return
+        if not self._account_checked(now):
+            return
 
         due = [s for s in SOURCE_ORDER if self.due(s) <= now]
         if self.offline:
@@ -495,6 +516,56 @@ class Engine:
                 self.offline_retry_at = now + OFFLINE_RETRY
         events += self._system_check(now)
         self._finish(events, gap)
+
+    # ---------------------------------------------------------------- account
+
+    def _account_checked(self, now: float) -> bool:
+        """True when the current token is known to belong to the account the
+        stored data came from. A new token is checked with GET /user first;
+        if it is another account, everything from the old one is dropped
+        before anything is fetched with the new token."""
+        fp = self.auth.fingerprint()
+        if not fp or fp == self.store.kv_get("token_fp", ""):
+            return True
+        if now < self.account_retry_at:
+            return False
+        try:
+            # never answer this from a cached response of another token
+            self.store.clear_http_cache()
+            res = self.client.get(API + "/user", conditional=False)
+            data = res.data if isinstance(res.data, dict) else {}
+            login = str(data.get("login") or "")
+            if not login:
+                raise ApiError("GET /user returned no login")
+        except (Offline, RateLimited, AuthFailed, NoToken) as e:
+            self._interrupt(e, now)
+            self.account_retry_at = now + ACCOUNT_RETRY
+            self.on_change()
+            return False
+        except Exception as e:
+            self.log.info("account check failed: %s", logsetup.scrub(str(e) if isinstance(e, ApiError) else type(e).__name__))
+            self.account_retry_at = now + ACCOUNT_RETRY
+            self.on_change()
+            return False
+        self.account_retry_at = 0.0
+        previous = self.auth.login
+        if previous and previous.lower() != login.lower():
+            self._reset_account()
+        self._set_viewer(login, str(data.get("avatar_url") or ""))
+        self.store.kv_set("token_fp", fp)
+        if self.offline:
+            self.offline = False
+            self.offline_error = ""
+        return True
+
+    def _reset_account(self) -> None:
+        self.log.info("GitHub account changed; cleared the previous account's data")
+        with self.lock:
+            self.store.reset_account()
+            self.src = {name: SourceState() for name in SOURCE_ORDER}
+            self._load_state()
+            self.last_sync_at = 0
+        self.on_change()
 
     def _interrupt(self, e: Exception, now: float) -> None:
         if isinstance(e, Offline):

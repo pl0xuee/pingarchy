@@ -9,6 +9,8 @@ import os
 import re
 import threading
 
+from . import fsutil
+
 _lock = threading.Lock()
 _secrets: set[str] = set()
 
@@ -79,16 +81,14 @@ def setup(log_path: str | None, stderr_level: int = logging.WARNING) -> logging.
     flt = ScrubFilter()
     if log_path:
         try:
-            fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            os.close(fd)
-            os.chmod(log_path, 0o600)
+            fsutil.touch_secure(log_path)
             fh = logging.handlers.RotatingFileHandler(
                 log_path, maxBytes=1024 * 1024, backupCount=3, encoding="utf-8"
             )
             fh.setFormatter(fmt)
             fh.addFilter(flt)
             logger.addHandler(fh)
-        except OSError:
+        except (OSError, fsutil.UnsafeState):
             pass
     sh = logging.StreamHandler()  # stderr: diagnostics only
     sh.setLevel(stderr_level)

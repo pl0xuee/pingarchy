@@ -2,7 +2,7 @@
 
 `Service.qml` starts one backend per shell: `python3 -I -u backend/daemon.py`. They talk newline-delimited JSON (NDJSON) over the process's stdin/stdout, one JSON object per line, UTF-8, each line at most 4 MiB. stderr is for diagnostics only (never secrets). No sockets, no ports.
 
-The backend decides **what** happened and **whether** it deserves a desktop notification (toggles, quiet hours, snooze, dedupe, coalescing). The shell decides **how** it reads (translated text) and sends it with `omarchy-notification-send`, so notifications follow the user's Omarchy language like the rest of the panel.
+The backend decides **what** happened and **whether** it deserves a desktop notification (toggles, quiet hours, snooze, dedupe, coalescing). The shell decides **how** it reads (translated text), so notifications follow the user's Omarchy language like the rest of the panel, and hands the text back with `notify`. The backend sends it to `org.freedesktop.Notifications` over the session bus, so repository names and titles never appear on a process command line.
 
 ## Requests (shell → backend)
 
@@ -35,6 +35,7 @@ Unknown commands reply `ok:false, code:"unknown_command"`. Malformed params repl
 | `rerun_failed` | `{"repo": "o/r", "runId": int}` | `POST /repos/{o}/{r}/actions/runs/{id}/rerun-failed-jobs`. |
 | `approve_run` | `{"repo": "o/r", "runId": int}` | `POST /repos/{o}/{r}/actions/runs/{id}/approve` (fork PR waiting for approval). |
 | `diagnostics` | `{}` | reply with non-secret state: version, auth source, scopes, rate limit, per-source last status/time, DB path, log path. |
+| `notify` | `{"headline": str, "body": str, "urgency": "low"\|"normal"\|"critical", "glyph": str, "replacesId": int, "actions": [{"label": str, "argv": [str]}]}` | show a desktop notification over the session bus with Omarchy's `omarchy-glyph`, `omarchy-actions` and `omarchy-exec-argv` hints; reply `{"id": int}`. At most 3 actions; each `argv` must start with `omarchy-shell` and every word must match `[A-Za-z0-9._-]{1,64}`, so no repository, title or item key can be put on a command line (the shell passes random tokens instead). `code:"notify_unavailable"` when the bus or `python-gobject` is missing. |
 | `mark_activity_seen` | `{}` | set `activitySeenAt` = now (persisted), so `counts.activityNew` becomes 0; reply `{"activitySeenAt": ms}` and a fresh `snapshot` follows. The panel sends it when the Activity tab is shown. |
 
 `repo` must match `^[A-Za-z0-9_.-]{1,39}/[A-Za-z0-9_.-]{1,100}$`; `runId` and thread ids must be positive integers below 2^53; `key` at most 200 chars. Anything else → `bad_params`.
@@ -271,4 +272,4 @@ Decisions the backend made where the spec above left room. None of them change a
 **Storage**
 - Extra columns beyond the list above: `hidden.hidden_at`, `held.bucket` (`away` or `digest`), `followers.first_seen`, `baseline.at`.
 - A corrupt DB is moved to `state.db.corrupt-<ts>`, and a DB with a newer schema to `state.db.newer-<ts>`. Both start fresh with a silent rebaseline.
-- `PINGARCHY_STATE_DIR` overrides the state directory. `PINGARCHY_FAKE_FIXTURES` (tests only) swaps the network for a fixture-driven fake transport and logs that loudly.
+- State lives in `$XDG_STATE_HOME/pingarchy` (default `~/.local/state/pingarchy`). The daemon refuses to start if that directory, or a file in it, is a symlink, is not owned by the user, or cannot be made private (0700 directory, 0600 files). There are no environment overrides; tests build the daemon with a fake transport from `tests/fake_daemon.py`.

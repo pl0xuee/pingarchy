@@ -29,7 +29,7 @@ import signal  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
 
-from backend import logsetup  # noqa: E402
+from backend import fsutil, logsetup, notifier  # noqa: E402
 from backend.auth import Auth  # noqa: E402
 from backend.engine import Engine  # noqa: E402
 from backend.httpclient import ApiError, GitHubClient, RateLimited, UrllibTransport  # noqa: E402
@@ -48,14 +48,7 @@ from backend.version import PROTOCOL, VERSION  # noqa: E402
 LOCKOUT_MSG = "Another Pingarchy backend is running"
 
 
-def _lock_wait() -> float:
-    try:
-        return min(30.0, max(0.0, float(os.environ.get("PINGARCHY_LOCK_WAIT", "4"))))
-    except ValueError:
-        return 4.0
-
-
-LOCK_WAIT_S = _lock_wait()
+LOCK_WAIT_S = 4.0
 LOCK_RETRY_S = 3.0
 WORKER_ERROR_SLEEP = 2.0
 REMOTE = frozenset({"mark_read", "mark_all_read", "mute_thread", "rerun_failed", "approve_run"})
@@ -76,15 +69,8 @@ def install_excepthook(log) -> None:
 
 
 def state_dir() -> str:
-    override = os.environ.get("PINGARCHY_STATE_DIR")
-    if override:
-        base = os.path.abspath(os.path.expanduser(override))
-    else:
-        xdg = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
-        base = os.path.join(os.path.abspath(xdg), "pingarchy")
-    os.makedirs(base, mode=0o700, exist_ok=True)
-    os.chmod(base, 0o700)
-    return base
+    xdg = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return os.path.join(os.path.abspath(xdg), "pingarchy")
 
 
 class Snapshotter(threading.Thread):
@@ -132,10 +118,15 @@ class Snapshotter(threading.Thread):
 
 
 class Daemon:
-    def __init__(self):
+    def __init__(self, state_path=None, transport=None, token_provider=None, lock_wait=LOCK_WAIT_S):
+        """The arguments are for tests (tests/fake_daemon.py), which pass a
+        temporary state dir and a fixture-driven transport. main() passes
+        none of them, and nothing in the environment can change that."""
         os.umask(0o077)
         self.stop = threading.Event()
-        self.dir = state_dir()
+        self.notify_send = notifier.send
+        self.lock_wait = lock_wait
+        self.dir = fsutil.secure_dir(state_path or state_dir())
         self.log_path = os.path.join(self.dir, "daemon.log")
         self.log = logsetup.setup(self.log_path)
         install_excepthook(self.log)
@@ -151,17 +142,11 @@ class Daemon:
             if db_note:
                 self.log.warning("%s", db_note)
 
-        fake_dir = os.environ.get("PINGARCHY_FAKE_FIXTURES")
-        if fake_dir:
-            # Test-only fake transport. Never active without the env var.
-            from backend.fake import FakeTransport
-
-            transport = FakeTransport.from_dir(fake_dir, log_path=os.path.join(self.dir, "fake-requests.log"))
-            self.auth = Auth(providers=[("env", transport.token)])
-            self.log.warning("FAKE TRANSPORT ACTIVE (PINGARCHY_FAKE_FIXTURES)")
-        else:
+        if transport is None:
             transport = UrllibTransport()
             self.auth = Auth()
+        else:
+            self.auth = Auth(providers=[("env", token_provider)] if token_provider else None)
         self.client = GitHubClient(transport, self.auth, self.store)
         self.engine = Engine(
             self.store, self.client, self.auth,
@@ -179,7 +164,7 @@ class Daemon:
         return os.path.join(self.dir, "daemon.lock")
 
     def _try_lock(self):
-        fd = os.open(self._lock_path(), os.O_RDWR | os.O_CREAT, 0o600)
+        fd = fsutil.secure_file(self._lock_path())
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -190,7 +175,7 @@ class Daemon:
     def _take_lock(self):
         # A plugin reload starts the new backend while the old one is still
         # exiting, so give the previous holder a moment before giving up.
-        deadline = time.monotonic() + LOCK_WAIT_S
+        deadline = time.monotonic() + self.lock_wait
         fd = self._try_lock()
         while fd is None and time.monotonic() < deadline:
             time.sleep(0.2)
@@ -289,6 +274,11 @@ class Daemon:
                 data = e.cmd_mark_activity_seen(p.get("at"))
             elif cmd == "diagnostics":
                 data = e.diagnostics()
+            elif cmd == "notify":
+                try:
+                    data = {"id": self.notify_send(p)}
+                except notifier.Unavailable as err:
+                    raise CommandError("notify_unavailable", str(err)) from err
             elif cmd == "mark_read":
                 tid = e.local_mark_read(p["key"])
                 if tid:
@@ -375,7 +365,12 @@ class Daemon:
 
 
 def main() -> int:
-    return Daemon().run()
+    try:
+        daemon = Daemon()
+    except fsutil.UnsafeState as e:
+        print(f"pingarchy: refusing to start: {e}", file=sys.stderr, flush=True)
+        return 2
+    return daemon.run()
 
 
 if __name__ == "__main__":

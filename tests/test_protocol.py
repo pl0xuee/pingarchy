@@ -107,3 +107,69 @@ class EmitterTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NotifyTests(unittest.TestCase):
+    """Notification text goes over the session bus; command lines stay plain."""
+
+    def good(self, **over):
+        p = {"headline": "widgets · Review requested", "body": "Fix the thing · alice",
+             "urgency": "normal", "glyph": "x",
+             "actions": [{"label": "Open", "argv": ["omarchy-shell", "pl0xuee.pingarchy", "openItem", "ab12cd34"]}]}
+        p.update(over)
+        return p
+
+    def code(self, params):
+        with self.assertRaises(CommandError) as cm:
+            validate("notify", params)
+        return cm.exception.code
+
+    def test_valid(self):
+        v = validate("notify", self.good(replacesId=7))
+        self.assertEqual(v["replacesId"], 7)
+        self.assertEqual(v["actions"][0]["argv"][3], "ab12cd34")
+        self.assertEqual(validate("notify", self.good())["replacesId"], 0)
+
+    def test_item_keys_and_repos_cannot_reach_argv(self):
+        for word in ("pr:acme/widgets#5:changes_requested", "acme/widgets", "notif:123", "a b", "", "x" * 65):
+            argv = ["omarchy-shell", "pl0xuee.pingarchy", "openItem", word]
+            self.assertEqual(self.code(self.good(actions=[{"label": "Open", "argv": argv}])), "bad_params", word)
+
+    def test_only_omarchy_shell_runs(self):
+        for argv in (["bash", "-c", "x"], ["xdg-open", "u"], ["omarchy-shell"], "omarchy-shell x"):
+            self.assertEqual(self.code(self.good(actions=[{"label": "Open", "argv": argv}])), "bad_params", argv)
+
+    def test_limits(self):
+        self.assertEqual(self.code(self.good(headline="")), "bad_params")
+        self.assertEqual(self.code(self.good(headline="h" * 201)), "bad_params")
+        self.assertEqual(self.code(self.good(urgency="loud")), "bad_params")
+        self.assertEqual(self.code(self.good(replacesId=-1)), "bad_params")
+        act = {"label": "Open", "argv": ["omarchy-shell", "x"]}
+        self.assertEqual(self.code(self.good(actions=[act] * 4)), "bad_params")
+
+
+class NotifierTests(unittest.TestCase):
+    def test_builds_omarchy_hints(self):
+        from backend import notifier
+        n = validate("notify", NotifyTests().good(urgency="critical", replacesId=3))
+        seen = {}
+
+        def fake_call(params, hints):
+            seen["params"], seen["hints"] = params, hints
+            return 42
+
+        self.assertEqual(notifier.send(n, call=fake_call), 42)
+        self.assertEqual(seen["params"], ("Pingarchy", 3, "widgets · Review requested", "Fix the thing · alice"))
+        h = seen["hints"]
+        self.assertEqual(h["urgency"], ("y", 2))
+        self.assertEqual(h["omarchy-glyph"], ("s", "x"))
+        self.assertEqual(json.loads(h["omarchy-actions"][1]),
+                         [{"label": "Open", "argv": ["omarchy-shell", "pl0xuee.pingarchy", "openItem", "ab12cd34"]}])
+        self.assertEqual(json.loads(h["omarchy-exec-argv"][1]), ["omarchy-shell", "pl0xuee.pingarchy", "openItem", "ab12cd34"])
+
+    def test_no_actions_no_click_command(self):
+        from backend import notifier
+        n = validate("notify", NotifyTests().good(actions=[]))
+        _, hints = notifier.build(n)
+        self.assertNotIn("omarchy-actions", hints)
+        self.assertNotIn("omarchy-exec-argv", hints)

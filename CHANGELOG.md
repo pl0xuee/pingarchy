@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.3 (2026-12-03)
+
+- Desktop notifications go straight to the notification service over D-Bus. Repository names and issue and PR titles no longer appear on a command line, where other local users could read them. The Open and Mark read buttons pass a random one-time token instead of the item, and the backend accepts only `omarchy-shell` actions it built itself.
+- Signing `gh` in to a different GitHub account clears the cache and starts fresh, so the previous account's items, baselines and stars never show up under the new one.
+- Every GitHub request now has a hard 60-second limit, the TLS handshake included, so a stalled connection can't freeze checks.
+- The state folder and its files must be private and owned by you. Pingarchy refuses to follow a symlink there and tightens loose permissions (0700 folder, 0600 files).
+- Removed the test-only environment switches (`PINGARCHY_STATE_DIR`, `PINGARCHY_FAKE_FIXTURES`, `PINGARCHY_LOCK_WAIT`) and moved the fake GitHub out of the shipped backend.
+- The README now spells out which token scopes are used and what the local cache keeps, and for how long.
+
 ## 0.1.2 (2026-12-03)
 
 - The **Update** link now opens the release notes instead of updating in a terminal. Pingarchy no longer runs `omarchy plugin update --yes`, which skipped the diff and confirmation. To update, run `omarchy plugin update pl0xuee.pingarchy`, review the diff, confirm, then `omarchy restart shell`.

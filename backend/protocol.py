@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import threading
 
 from . import logsetup
@@ -86,10 +87,42 @@ def _repo(p: dict) -> str:
     return v
 
 
+# Words of a notification action's command line. omarchy-shell plus plain
+# words only: a repository, title or item key (all of which carry "/" or ":")
+# can never be put on a command line this way.
+ARGV_WORD_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+NOTIFY_HEADLINE_MAX = 200
+NOTIFY_BODY_MAX = 1000
+
+
+def _text(p: dict, name: str, hi: int, required: bool = True) -> str:
+    v = p.get(name, None if required else "")
+    if not isinstance(v, str) or len(v) > hi or (required and not v):
+        raise bad(f"'{name}' must be a string of up to {hi} characters")
+    return v
+
+
+def _actions(p: dict) -> list:
+    v = p.get("actions", [])
+    if not isinstance(v, list) or len(v) > 3:
+        raise bad("'actions' must be a list of at most 3")
+    out = []
+    for a in v:
+        if not isinstance(a, dict):
+            raise bad("each action must be an object")
+        label = _text(a, "label", 40)
+        argv = a.get("argv")
+        if (not isinstance(argv, list) or not 2 <= len(argv) <= 5 or argv[0] != "omarchy-shell"
+                or not all(isinstance(w, str) and ARGV_WORD_RE.match(w) for w in argv)):
+            raise bad("an action's argv must be omarchy-shell and plain words")
+        out.append({"label": label, "argv": list(argv)})
+    return out
+
+
 COMMANDS = (
     "hello", "set_config", "refresh", "set_panel_open", "set_locked", "mark_read",
     "mark_all_read", "mute_thread", "snooze", "snooze_all", "dismiss", "rerun_failed",
-    "approve_run", "diagnostics", "mark_activity_seen",
+    "approve_run", "diagnostics", "mark_activity_seen", "notify",
 )
 
 
@@ -124,6 +157,16 @@ def validate(cmd: str, params) -> dict:
         return {"minutes": _int(p, "minutes", 0, 10080)}
     if cmd in ("rerun_failed", "approve_run"):
         return {"repo": _repo(p), "runId": _int(p, "runId", 1, MAX_ID)}
+    if cmd == "notify":
+        urgency = p.get("urgency", "normal")
+        if urgency not in ("low", "normal", "critical"):
+            raise bad("'urgency' must be low, normal or critical")
+        return {"headline": _text(p, "headline", NOTIFY_HEADLINE_MAX),
+                "body": _text(p, "body", NOTIFY_BODY_MAX, required=False),
+                "glyph": _text(p, "glyph", 8, required=False),
+                "urgency": urgency,
+                "replacesId": _int(p, "replacesId", 0, 0xFFFFFFFF) if "replacesId" in p else 0,
+                "actions": _actions(p)}
     if cmd == "mark_activity_seen":
         if "at" in p:
             return {"at": _int(p, "at", 0, MAX_ID)}

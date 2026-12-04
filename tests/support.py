@@ -18,9 +18,9 @@ if ROOT not in sys.path:
 from backend import logsetup  # noqa: E402
 from backend.auth import Auth  # noqa: E402
 from backend.engine import Engine  # noqa: E402
-from backend.fake import FakeTransport  # noqa: E402
 from backend.httpclient import GitHubClient  # noqa: E402
 from backend.store import open_store  # noqa: E402
+from fake import FakeTransport  # noqa: E402
 
 import logging  # noqa: E402
 
@@ -80,6 +80,16 @@ def default_data() -> dict:
     }
 
 
+# GET /user: the account check before the first sync with a token.
+USER_ROUTE = {"method": "GET", "path": "/user", "responses": [ok({"login": "pl0xuee", "avatar_url": ""})]}
+
+
+def with_user_route(routes: list) -> list:
+    if any(r.get("path") == "/user" for r in routes):
+        return routes
+    return list(routes) + [USER_ROUTE]
+
+
 def routes_from(data: dict, notif_headers=None) -> list:
     nh = {"Last-Modified": "Mon, 30 Nov 2026 10:00:00 GMT", "X-Poll-Interval": "60"}
     if notif_headers:
@@ -91,6 +101,7 @@ def routes_from(data: dict, notif_headers=None) -> list:
         {"method": "POST", "path": "/graphql", "contains": "PingarchySponsors", "responses": [ok(data["sponsors"])]},
         {"method": "POST", "path": "/graphql", "contains": "PingarchyPeople", "responses": [ok(data["people"])]},
         {"method": "GET", "path": "/user/followers", "responses": [ok(data["followers"])]},
+        USER_ROUTE,
     ]
     for repo, runs in data["runs"].items():
         routes.append({"method": "GET", "path": f"/repos/{repo}/actions/runs?",
@@ -142,7 +153,7 @@ class Harness:
         self.transport.set_routes(routes_from(self.data))
 
     def set_routes(self, routes):
-        self.transport.set_routes(routes)
+        self.transport.set_routes(with_user_route(routes))
 
     def sync(self, force=True):
         """Run one tick with every source due."""

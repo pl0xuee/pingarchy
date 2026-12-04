@@ -396,14 +396,18 @@ Item {
 
   // --------------------------------------------------------- notifications
   // The backend decided an event deserves a pop-up; we word it in the
-  // user's language and hand it to omarchy-notification-send. One at a time
-  // through `notifier`, so a summary's id can be captured and replaced.
+  // user's language and hand it back to the backend, which sends it to the
+  // notification service over the session bus (backend/notifier.py). The
+  // text never goes on a command line, where other local users could read
+  // it. One at a time, so a summary's id can be captured and replaced.
 
   property var _notifyQueue: []
+  property bool _notifyBusy: false
   property string _summaryId: ""
-  property bool _notifyIsSummary: false
-  // url per notified key, so a click still opens after the item scrolled out
-  property var _notifiedUrls: ({})
+  // The card's buttons run `omarchy-shell pl0xuee.pingarchy <method> <token>`,
+  // and that command line is public. So they carry a random token, never the
+  // item key (which names the repository); this maps the token back.
+  property var _notifyTokens: ({})
 
   function _queueNotification(data) {
     if (!data || typeof data !== "object") return
@@ -415,53 +419,49 @@ Item {
     _drainNotifications()
   }
 
-  function _noDash(text) { return String(text).charAt(0) === "-" ? "⁠" + text : String(text) }
+  function _newToken(key, url) {
+    var token = ""
+    for (var i = 0; i < 4; i++) token += Math.floor(Math.random() * 0x100000000).toString(16).padStart(8, "0")
+    var tokens = Object.assign({}, _notifyTokens)
+    tokens[token] = { key: key, url: url }
+    var all = Object.keys(tokens)
+    if (all.length > 200) delete tokens[all[0]]
+    _notifyTokens = tokens
+    return token
+  }
 
   function _drainNotifications() {
-    if (notifier.running || _notifyQueue.length === 0) return
+    if (_notifyBusy || _notifyQueue.length === 0 || !backendReady) return
     var q = _notifyQueue.slice()
     var data = q.shift()
     _notifyQueue = q
     var c = Model.notificationContent(data, strings)
     if (!c.headline) { _drainNotifications(); return }
     var summary = data.mode !== "single"
-    var argv = ["omarchy-notification-send", "--app-name", "Pingarchy", "-g", Model.GLYPH,
-                "-u", c.urgency, "-p"]
-    if (summary && /^[0-9]{1,10}$/.test(_summaryId)) argv.push("-r", _summaryId)
-    argv.push(_noDash(c.headline))
-    if (c.body !== "") argv.push(_noDash(c.body))
+    var params = { headline: c.headline, body: c.body, urgency: c.urgency, glyph: Model.GLYPH }
+    if (summary && /^[0-9]{1,10}$/.test(_summaryId)) params.replacesId = Number(_summaryId)
     var key = String(c.key || "")
     if (!summary && /^[a-z_]{1,20}:[A-Za-z0-9:_.\/-]{1,180}$/.test(key)) {
-      if (c.url !== "") {
-        var urls = Object.assign({}, _notifiedUrls)
-        urls[key] = c.url
-        var keys = Object.keys(urls)
-        if (keys.length > 200) delete urls[keys[0]]
-        _notifiedUrls = urls
-      }
-      argv.push("--action", strings.t("notify.open", "Open"), "omarchy-shell", Model.PLUGIN_ID, "openItem",
-                "--action", strings.t("notify.markRead", "Mark read"), "omarchy-shell", Model.PLUGIN_ID, "markRead",
-                "--with", key)
+      var token = _newToken(key, c.url)
+      params.actions = [
+        { label: strings.t("notify.open", "Open"), argv: ["omarchy-shell", Model.PLUGIN_ID, "openItem", token] },
+        { label: strings.t("notify.markRead", "Mark read"), argv: ["omarchy-shell", Model.PLUGIN_ID, "markRead", token] }
+      ]
     } else {
-      argv.push("--action", strings.t("notify.openPanel", "Open panel"), "omarchy-shell", "shell", "summon", Model.PLUGIN_ID,
-                "--action", strings.t("notify.markAllRead", "Mark all read"), "omarchy-shell", Model.PLUGIN_ID, "markAllRead")
+      params.actions = [
+        { label: strings.t("notify.openPanel", "Open panel"), argv: ["omarchy-shell", "shell", "summon", Model.PLUGIN_ID] },
+        { label: strings.t("notify.markAllRead", "Mark all read"), argv: ["omarchy-shell", Model.PLUGIN_ID, "markAllRead"] }
+      ]
     }
-    _notifyIsSummary = summary
-    notifier.command = argv
-    notifier.running = true
+    _notifyBusy = true
+    request("notify", params, function(ok, result, error) {
+      if (ok && summary && result && /^[0-9]{1,10}$/.test(String(result.id))) _summaryId = String(result.id)
+      if (!ok) console.warn("pingarchy: notification not shown:", Model.plain(error && error.message ? error.message : "", 200))
+      _notifyBusy = false
+      Qt.callLater(root._drainNotifications)
+    }, 10000)
   }
-
-  Process {
-    id: notifier
-    running: false
-    stdout: SplitParser {
-      onRead: function(line) {
-        var id = String(line || "").trim()
-        if (root._notifyIsSummary && /^[0-9]{1,10}$/.test(id)) root._summaryId = id
-      }
-    }
-    onRunningChanged: if (!running) Qt.callLater(root._drainNotifications)
-  }
+  onBackendReadyChanged: if (backendReady) Qt.callLater(root._drainNotifications)
 
   // --------------------------------------------------------------- IPC
   // One target for the whole shell (the service exists once), so it works
@@ -471,17 +471,22 @@ Item {
     target: Model.PLUGIN_ID
     enabled: root.active
 
-    function openItem(key: string): string {
-      var k = String(key || "")
+    // `ref` is a notification token; a raw item key also works when typed
+    // by hand.
+    function openItem(ref: string): string {
+      var r = String(ref || "")
+      var tok = root._notifyTokens[r]
+      var k = tok ? tok.key : r
       var item = root.findItem(k)
       if (item) { root.openItem(item); return "ok" }
-      var url = root._notifiedUrls[k]
-      if (url) { root.openUrl(url); root.request("mark_read", { key: k }); return "ok" }
+      if (tok && tok.url) { root.openUrl(tok.url); root.request("mark_read", { key: k }); return "ok" }
       Qt.openUrlExternally(Model.NOTIFICATIONS_URL)
       return "gone"
     }
-    function markRead(key: string): string {
-      var k = String(key || "")
+    function markRead(ref: string): string {
+      var r = String(ref || "")
+      var tok = root._notifyTokens[r]
+      var k = tok ? tok.key : r
       if (k.length === 0 || k.length > 200) return "bad key"
       var item = root.findItem(k)
       if (item && item.threadId > 0) root.markRead(item, true)

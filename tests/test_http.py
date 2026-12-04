@@ -1,10 +1,11 @@
 import io
+import socket
+import time
 import unittest
 
 import support
 from backend import httpclient
 from backend.auth import Auth
-from backend.fake import FakeTransport
 from backend.httpclient import (
     API,
     ApiError,
@@ -14,9 +15,11 @@ from backend.httpclient import (
     Offline,
     RateLimited,
     ServerError,
+    TokenChanged,
     TransportError,
 )
 from backend.store import Store
+from fake import FakeTransport
 
 URL = API + "/user/followers?per_page=100"
 _STORES = []
@@ -79,7 +82,7 @@ class ConditionalTests(unittest.TestCase):
         c, t, auth, *_ = make(routes)
         c.get(API + "/notifications?all=false")
         h = t.calls[0]["headers"]
-        self.assertEqual(h["User-Agent"], "pingarchy/0.1.2")
+        self.assertEqual(h["User-Agent"], "pingarchy/0.1.3")
         self.assertEqual(h["Accept"], "application/vnd.github+json")
         self.assertEqual(h["X-GitHub-Api-Version"], "2022-11-28")
         self.assertEqual(h["Authorization"], "Bearer " + support.TOKEN)
@@ -135,10 +138,16 @@ class RateLimitTests(unittest.TestCase):
 
 
 class AuthTests(unittest.TestCase):
-    def test_401_rereads_token_once_then_succeeds(self):
+    def test_401_with_a_new_token_stops_for_the_account_check(self):
+        # A different token may be another account (gh auth switch): the
+        # request is not replayed with it. The engine checks GET /user first.
         tokens = iter(["ghp_firstTOKENaaaaaaaaaaaaaaaaaaaa", "ghp_secondTOKENbbbbbbbbbbbbbbbbbb"])
         routes = [route([{"status": 401, "headers": {}, "json": {"message": "Bad credentials"}}, support.ok([])])]
-        c, t, auth, *_ = make(routes, providers=[("gh", lambda: next(tokens))])
+        c, t, auth, *_ = make(routes, providers=[("gh", lambda: next(tokens, "ghp_secondTOKENbbbbbbbbbbbbbbbbbb"))])
+        with self.assertRaises(TokenChanged):
+            c.get(URL)
+        self.assertEqual(len(t.calls), 1)
+        self.assertTrue(auth.has_token())
         self.assertEqual(c.get(URL).data, [])
         self.assertEqual(auth.state, "ok")
         self.assertEqual(t.calls[1]["headers"]["Authorization"], "Bearer ghp_secondTOKENbbbbbbbbbbbbbbbbbb")
@@ -195,10 +204,42 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(cm.exception.kind, "redirect")
 
     def test_body_cap(self):
+        far = time.monotonic() + 60
         with self.assertRaises(TransportError) as cm:
-            httpclient._read_capped(io.BytesIO(b"x" * (httpclient.MAX_BODY + 1)))
+            httpclient._read_capped(io.BytesIO(b"x" * (httpclient.MAX_BODY + 1)), far)
         self.assertEqual(cm.exception.kind, "too_large")
-        self.assertEqual(len(httpclient._read_capped(io.BytesIO(b"abc"))), 3)
+        self.assertEqual(len(httpclient._read_capped(io.BytesIO(b"abc"), far)), 3)
+
+    def test_body_read_stops_at_deadline(self):
+        with self.assertRaises(TransportError) as cm:
+            httpclient._read_capped(io.BytesIO(b"abc"), time.monotonic() - 1)
+        self.assertEqual(cm.exception.kind, "offline")
+
+    def test_watchdog_unblocks_a_stalled_read(self):
+        # A server that sends nothing: the read would sit for the socket
+        # timeout over and over. The watchdog cuts it off at the deadline.
+        a, b = socket.socketpair()
+        try:
+            a.settimeout(10)
+            start = time.monotonic()
+            with httpclient._Watchdog(0.2) as dog:
+                dog.attach(a)
+                self.assertEqual(a.recv(10), b"")
+            self.assertTrue(dog.expired)
+            self.assertLess(time.monotonic() - start, 5)
+        finally:
+            a.close()
+            b.close()
+
+    def test_watchdog_cancelled_in_time(self):
+        with httpclient._Watchdog(0.2) as dog:
+            pass
+        time.sleep(0.3)
+        self.assertFalse(dog.expired)
+
+    def test_connections_report_their_socket(self):
+        conn = httpclient._TrackedHTTPSConnection("api.github.com")
+        self.assertIs(conn._create_connection, httpclient._create_tracked_connection)
 
     def test_next_link_must_be_api(self):
         self.assertEqual(httpclient.next_link({"link": '<https://api.github.com/x?page=2>; rel="next"'}),

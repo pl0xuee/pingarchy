@@ -29,6 +29,10 @@ API = "https://api.github.com"
 API_HOST = "api.github.com"
 MAX_BODY = 5 * 1024 * 1024
 TIMEOUT = 30
+# Wall-clock limit for one request, connect to last body byte. TIMEOUT only
+# bounds each socket operation, so a server trickling bytes could otherwise
+# hold a request (and the worker) open indefinitely.
+DEADLINE = 60
 
 
 # ----------------------------------------------------------------- errors
@@ -62,6 +66,11 @@ class RateLimited(ApiError):
 
 class AuthFailed(ApiError):
     code = "signed_out"
+
+
+class TokenChanged(AuthFailed):
+    """A 401 led to a different token (gh auth switch, re-login). The request
+    is not retried with it: the engine first checks which account it is."""
 
 
 class NoToken(ApiError):
@@ -110,11 +119,83 @@ class _RefuseForeignRedirects(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _read_capped(fp) -> bytes:
-    data = fp.read(MAX_BODY + 1)
-    if len(data) > MAX_BODY:
-        raise TransportError("too_large", "response body exceeds 5 MiB")
-    return data
+def _read_capped(fp, deadline: float) -> bytes:
+    chunks, size = [], 0
+    read = getattr(fp, "read1", fp.read)
+    while True:
+        if time.monotonic() > deadline:
+            raise TransportError("offline", "request took too long")
+        chunk = read(64 * 1024)
+        if not chunk:
+            return b"".join(chunks)
+        size += len(chunk)
+        if size > MAX_BODY:
+            raise TransportError("too_large", "response body exceeds 5 MiB")
+        chunks.append(chunk)
+
+
+_conn_local = threading.local()
+
+
+class _Watchdog:
+    """Shuts down the request's socket once DEADLINE passes. That unblocks a
+    read stuck anywhere: TLS handshake, headers or body."""
+
+    def __init__(self, seconds: float):
+        self.expired = False
+        self.sock = None
+        self.lock = threading.Lock()
+        self.timer = threading.Timer(seconds, self._fire)
+        self.timer.daemon = True
+
+    def _shutdown(self):
+        if self.sock is not None:
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def _fire(self):
+        with self.lock:
+            self.expired = True
+            self._shutdown()
+
+    def attach(self, sock):
+        with self.lock:
+            self.sock = sock
+            if self.expired:
+                self._shutdown()
+
+    def __enter__(self):
+        _conn_local.dog = self
+        self.timer.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.timer.cancel()
+        _conn_local.dog = None
+        return False
+
+
+def _create_tracked_connection(*args, **kwargs):
+    sock = socket.create_connection(*args, **kwargs)
+    dog = getattr(_conn_local, "dog", None)
+    if dog is not None:
+        dog.attach(sock)  # before the TLS handshake, which can stall too
+    return sock
+
+
+class _TrackedHTTPSConnection(http.client.HTTPSConnection):
+    """Hands its raw socket to the current request's watchdog."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = _create_tracked_connection
+
+
+class _HTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_TrackedHTTPSConnection, req, context=self._context)
 
 
 _OFFLINE_ERRNOS = {
@@ -152,7 +233,7 @@ class UrllibTransport:
     def __init__(self):
         ctx = ssl.create_default_context()
         self.opener = urllib.request.build_opener(
-            urllib.request.HTTPSHandler(context=ctx), _RefuseForeignRedirects()
+            _HTTPSHandler(context=ctx), _RefuseForeignRedirects()
         )
 
     def request(self, method: str, url: str, headers: dict, body: bytes | None, timeout: float) -> HttpResult:
@@ -161,24 +242,32 @@ class UrllibTransport:
         req = urllib.request.Request(url, data=body, method=method)
         for k, v in headers.items():
             req.add_header(k, v)
+        deadline = time.monotonic() + DEADLINE
+        with _Watchdog(DEADLINE) as dog:
+            try:
+                return self._send(req, timeout, deadline)
+            except TransportError:
+                raise
+            except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as e:
+                if dog.expired:
+                    raise TransportError("offline", "request took too long") from None
+                raise _classify(e) from None
+
+    def _send(self, req, timeout: float, deadline: float) -> HttpResult:
         try:
             with self.opener.open(req, timeout=timeout) as resp:
                 if not is_api_url(resp.geturl()):
                     raise TransportError("redirect", "refused redirect")
-                return HttpResult(resp.status, dict(resp.headers.items()), _read_capped(resp))
+                return HttpResult(resp.status, dict(resp.headers.items()), _read_capped(resp, deadline))
         except urllib.error.HTTPError as e:
             try:
-                data = _read_capped(e) if e.fp else b""
+                data = _read_capped(e, deadline) if e.fp else b""
             except TransportError:
                 raise
             except Exception:
                 data = b""
             hdrs = dict(e.headers.items()) if e.headers else {}
             return HttpResult(e.code, hdrs, data)
-        except TransportError:
-            raise
-        except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as e:
-            raise _classify(e) from None
 
 
 # ----------------------------------------------------------------- client
@@ -354,10 +443,13 @@ class GitHubClient:
         res = self._send(method, url, body, extra)
         if res.status == 401:
             self.log.info("401 from GitHub; re-reading token")
+            before = self.auth.fingerprint()
             self.auth.load()
             if not self.auth.has_token():
                 self.auth.mark_rejected()
                 raise AuthFailed("GitHub rejected the token", 401)
+            if self.auth.fingerprint() != before:
+                raise TokenChanged("the GitHub token changed", 401)
             res = self._send(method, url, body, extra)
             if res.status == 401:
                 self.auth.mark_rejected()

@@ -14,7 +14,7 @@ import sqlite3
 import threading
 import time
 
-from . import logsetup
+from . import fsutil, logsetup
 
 DB_NAME = "state.db"
 
@@ -65,9 +65,7 @@ class Store:
         self.path = path
         self.lock = threading.RLock()
         if path != ":memory:":
-            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-            os.close(fd)
-            os.chmod(path, 0o600)
+            fsutil.touch_secure(path)
         self.conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=10)
         try:
             self.conn.execute("PRAGMA busy_timeout=5000")
@@ -171,6 +169,28 @@ class Store:
         self._exec("DELETE FROM kv_state WHERE key=?", (key,))
 
     # ------------------------------------------------------------ http cache
+
+    # Account-scoped state: everything learned from one GitHub account. The
+    # only kv_state kept across an account change is not about the account.
+    _KEEP_KV = ("update", "snoozed_until")
+
+    def reset_account(self) -> None:
+        """Forget everything learned from the previous GitHub account: cached
+        responses, items, hidden and held state, baselines, history."""
+        with self.lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                for table in ("http_cache", "seen_events", "hidden", "snapshots", "followers", "baseline", "held"):
+                    self.conn.execute(f"DELETE FROM {table}")
+                marks = ",".join("?" * len(self._KEEP_KV))
+                self.conn.execute(f"DELETE FROM kv_state WHERE key NOT IN ({marks})", self._KEEP_KV)
+                self.conn.execute("COMMIT")
+            except BaseException:
+                self.conn.execute("ROLLBACK")
+                raise
+
+    def clear_http_cache(self) -> None:
+        self._exec("DELETE FROM http_cache")
 
     def cache_get(self, url: str):
         row = self._one("SELECT etag, last_modified, body FROM http_cache WHERE url=?", (url,))

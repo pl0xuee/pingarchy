@@ -566,9 +566,60 @@ class StatesAndCommands(EngineTestCase):
         self.first_sync()
         d = self.h.engine.diagnostics()
         self.assertNotIn(support.TOKEN, repr(d))
-        self.assertEqual(d["version"], "0.1.2")
+        self.assertEqual(d["version"], "0.1.3")
         self.assertIn("notifications", d["sources"])
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AccountSwitch(EngineTestCase):
+    OTHER = "ghp_otherACCOUNTtokenccccccccccccccccccc"
+
+    def switch_token(self, login):
+        h = self.h
+        h.data["prs"]["data"]["viewer"]["login"] = login
+        h.data["repos"]["data"]["viewer"]["login"] = login
+        routes = [r for r in support.routes_from(h.data) if r.get("path") != "/user"]
+        routes.append({"method": "GET", "path": "/user", "responses": [ok({"login": login, "avatar_url": ""})]})
+        h.transport.set_routes(routes)
+        h.auth.providers = [("env", lambda: self.OTHER)]
+        h.engine.last_token_check = 0.0  # due for the periodic re-read
+
+    def hidden(self):
+        return [r[0] for r in self.h.store._all("SELECT key FROM hidden")]
+
+    def test_other_account_drops_old_data(self):
+        self.first_sync()
+        self.h.engine.cmd_dismiss("notif:9000000002")
+        self.assertTrue(self.hidden())
+        self.assertTrue(self.h.store._all("SELECT url FROM http_cache"))
+        self.switch_token("someone-else")
+        n = len(self.h.transport.calls)
+        self.h.sync()
+        self.assertEqual(self.h.transport.calls[n]["url"], engine_mod.API + "/user")
+        self.assertEqual(self.hidden(), [])
+        self.assertEqual(self.h.snapshot()["auth"]["login"], "someone-else")
+        # the new account is baselined silently, never announced as new
+        self.assertEqual(self.h.take(), [])
+
+    def test_same_account_new_token_keeps_data(self):
+        self.first_sync()
+        self.h.engine.cmd_dismiss("notif:9000000002")
+        self.switch_token("pl0xuee")
+        self.h.sync()
+        self.assertIn("notif:9000000002", self.hidden())
+        self.assertEqual(self.h.snapshot()["auth"]["login"], "pl0xuee")
+
+    def test_failed_check_fetches_nothing_and_backs_off(self):
+        self.first_sync()
+        self.switch_token("x")
+        self.h.transport.set_routes([{"method": "GET", "path": "/user",
+                                      "responses": [{"status": 500, "headers": {}, "json": {}}]}])
+        n = len(self.h.transport.calls)
+        self.h.sync()
+        self.assertEqual([c["url"] for c in self.h.transport.calls[n:]], [engine_mod.API + "/user"])
+        self.h.sync()
+        self.assertEqual(len(self.h.transport.calls), n + 1, "no retry before ACCOUNT_RETRY")
+        self.assertEqual(self.h.engine.next_wake_in(), engine_mod.MAX_WAKE, "does not spin")

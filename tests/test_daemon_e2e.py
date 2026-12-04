@@ -1,4 +1,5 @@
-"""End-to-end: run backend/daemon.py over a pipe with the fake transport."""
+"""End-to-end: run the backend daemon over a pipe with the fake transport
+(tests/fake_daemon.py)."""
 
 import json
 import os
@@ -14,20 +15,20 @@ import unittest
 import support
 from support import default_data, routes_from, thread
 
-DAEMON = os.path.join(support.ROOT, "backend", "daemon.py")
+DAEMON = os.path.join(support.ROOT, "tests", "fake_daemon.py")
 TIMEOUT = 10.0
 
 
 class Proc:
-    def __init__(self, state_dir, fixtures, extra_env=None):
+    def __init__(self, state_dir, fixtures, lock_wait=None):
         env = dict(os.environ)
-        env.update(extra_env or {})
         env.pop("GH_TOKEN", None)
         env.pop("GITHUB_TOKEN", None)
-        env["PINGARCHY_STATE_DIR"] = state_dir
-        env["PINGARCHY_FAKE_FIXTURES"] = fixtures
+        argv = [sys.executable, "-I", "-u", DAEMON, state_dir, fixtures]
+        if lock_wait is not None:
+            argv.append(str(lock_wait))
         self.p = subprocess.Popen(
-            [sys.executable, "-I", "-u", DAEMON], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, env=env, text=True, bufsize=1)
         self.q: queue.Queue = queue.Queue()
         self.raw: list[str] = []
@@ -134,8 +135,8 @@ class DaemonE2E(unittest.TestCase):
         st = os.stat(path)
         os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
 
-    def start(self, extra_env=None):
-        p = Proc(self.state, self.fix, extra_env)
+    def start(self, lock_wait=None):
+        p = Proc(self.state, self.fix, lock_wait)
         self.procs.append(p)
         return p
 
@@ -143,7 +144,7 @@ class DaemonE2E(unittest.TestCase):
         rid = p.send("hello", {"protocol": 1})
         r = p.reply(rid, seen=seen)
         self.assertTrue(r["ok"])
-        self.assertEqual(r["data"], {"protocol": 1, "version": "0.1.2"})
+        self.assertEqual(r["data"], {"protocol": 1, "version": "0.1.3"})
         p.wait_for(lambda m: m.get("type") == "snapshot", seen=seen)
         rid = p.send("set_config", {"config": {}})
         self.assertTrue(p.reply(rid, seen=seen)["ok"])
@@ -226,7 +227,7 @@ class DaemonE2E(unittest.TestCase):
     def test_second_instance_is_locked_out(self):
         p1 = self.start()
         self.hello_and_start(p1)
-        p2 = self.start({"PINGARCHY_LOCK_WAIT": "0.2"})
+        p2 = self.start(lock_wait=0.2)
         rid = p2.send("hello", {"protocol": 1})
         self.assertTrue(p2.reply(rid)["ok"])
         s = p2.wait_for(lambda m: m.get("type") == "snapshot")
@@ -241,19 +242,19 @@ class DaemonE2E(unittest.TestCase):
         # A plugin reload: the old backend still holds the lock briefly.
         p1 = self.start()
         self.hello_and_start(p1)
-        p2 = self.start({"PINGARCHY_LOCK_WAIT": "0.2"})
+        p2 = self.start(lock_wait=0.2)
         rid = p2.send("hello", {"protocol": 1})
         self.assertTrue(p2.reply(rid)["ok"])
         p1.close()
         self.assertEqual(p2.p.wait(TIMEOUT), 0)
-        p3 = self.start({"PINGARCHY_LOCK_WAIT": "0.2"})
+        p3 = self.start(lock_wait=0.2)
         snap = self.hello_and_start(p3)
         self.assertNotEqual(snap["data"]["sync"].get("error"), "Another Pingarchy backend is running")
 
     def test_waits_briefly_for_a_previous_backend(self):
         p1 = self.start()
         self.hello_and_start(p1)
-        p2 = self.start({"PINGARCHY_LOCK_WAIT": "8"})
+        p2 = self.start(lock_wait=8)
         time.sleep(0.5)
         p1.close()
         snap = self.hello_and_start(p2)

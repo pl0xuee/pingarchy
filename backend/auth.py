@@ -6,6 +6,7 @@ disk or passed in argv. scrub() knows about it from the moment it is read.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -142,6 +143,14 @@ class Auth:
     def has_token(self) -> bool:
         with self.lock:
             return self._token is not None
+
+    def fingerprint(self) -> str:
+        """Short hash of the current token (never the token itself), used to
+        notice that the account behind it may have changed."""
+        with self.lock:
+            if not self._token:
+                return ""
+            return hashlib.sha256(self._token.encode("utf-8")).hexdigest()[:16]
 
     def mark_ok(self) -> None:
         with self.lock:

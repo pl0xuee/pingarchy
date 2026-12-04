@@ -1,5 +1,5 @@
-"""Fake transport for tests. Only imported when PINGARCHY_FAKE_FIXTURES is
-set (see daemon.py); never reachable in normal runs.
+"""Fake transport for tests. It lives under tests/ and the backend never
+imports it: tests/fake_daemon.py hands it to the Daemon directly.
 
 routes.json:
   {"token": "ghp_x...",            # optional fake token (served as GH_TOKEN-like "env" source)
@@ -23,7 +23,7 @@ import json
 import os
 import threading
 
-from .httpclient import API, HttpResult, TransportError
+from backend.httpclient import API, HttpResult, TransportError
 
 
 class FakeTransport:

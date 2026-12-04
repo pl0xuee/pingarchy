@@ -144,7 +144,7 @@ class NotifyTests(unittest.TestCase):
 
     def good(self, **over):
         p = {"headline": "widgets · Review requested", "body": "Fix the thing · alice",
-             "urgency": "normal", "glyph": "x",
+             "urgency": "normal", "glyph": "x", "account": "alice",
              "actions": [{"label": "Open", "argv": ["omarchy-shell", "pl0xuee.pingarchy", "openItem", "ab12cd34"]}]}
         p.update(over)
         return p
@@ -159,6 +159,15 @@ class NotifyTests(unittest.TestCase):
         self.assertEqual(v["replacesId"], 7)
         self.assertEqual(v["actions"][0]["argv"][3], "ab12cd34")
         self.assertEqual(validate("notify", self.good())["replacesId"], 0)
+
+    def test_every_notification_names_its_account(self):
+        self.assertEqual(validate("notify", self.good())["account"], "alice")
+        self.assertEqual(validate("notify", self.good(account=""))["account"], "", "a notice about no account")
+        p = self.good()
+        del p["account"]
+        self.assertEqual(self.code(p), "bad_params", "never shown unbound")
+        for bad_account in (None, 7, "a b", "x" * 40, "-x"):
+            self.assertEqual(self.code(self.good(account=bad_account)), "bad_params", bad_account)
 
     def test_item_keys_and_repos_cannot_reach_argv(self):
         for word in ("pr:acme/widgets#5:changes_requested", "acme/widgets", "notif:123", "a b", "", "x" * 65):
@@ -203,3 +212,12 @@ class NotifierTests(unittest.TestCase):
         _, hints = notifier.build(n)
         self.assertNotIn("omarchy-actions", hints)
         self.assertNotIn("omarchy-exec-argv", hints)
+
+
+class CloseTests(unittest.TestCase):
+    def test_closes_only_valid_card_ids(self):
+        from backend import notifier
+        calls = []
+        notifier.close([5, 0, -1, 2**32, 9], call=calls.append)
+        notifier.close([], call=calls.append)
+        self.assertEqual(calls, [[5, 9]])

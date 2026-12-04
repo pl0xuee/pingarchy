@@ -576,7 +576,10 @@ Item {
     var c = Model.notificationContent(data, strings)
     if (!c.headline) { _drainNotifications(); return }
     var summary = data.mode !== "single"
-    var params = { headline: c.headline, body: c.body, urgency: c.urgency, glyph: Model.GLYPH }
+    // `account` too: the backend shows it only if that is still the
+    // verified account, so one already on its way when the account changes
+    // is dropped there, and the change closes the previous account's cards.
+    var params = { headline: c.headline, body: c.body, urgency: c.urgency, glyph: Model.GLYPH, account: account }
     if (summary && /^[0-9]{1,10}$/.test(_summaryId)) params.replacesId = Number(_summaryId)
     var key = String(c.key || "")
     if (!summary && /^[a-z_]{1,20}:[A-Za-z0-9:_.\/-]{1,180}$/.test(key)) {
@@ -601,7 +604,9 @@ Item {
         _summaryId = String(result.id)
         _summaryAccount = account.toLowerCase()
       }
-      if (!ok) console.warn("pingarchy: notification not shown:", Model.plain(error && error.message ? error.message : "", 200))
+      // account_changed: it was about the previous account, dropped on purpose
+      if (!ok && !(error && error.code === "account_changed"))
+        console.warn("pingarchy: notification not shown:", Model.plain(error && error.message ? error.message : "", 200))
       _notifyBusy = false
       Qt.callLater(root._drainNotifications)
     }, 10000)

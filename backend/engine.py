@@ -171,7 +171,7 @@ def _rec(item, **meta) -> dict:
 class Engine:
     def __init__(self, store, client, auth, clock=time.time, localtime=time.localtime,
                  on_notify=None, on_change=None, lockout: str = "", paths=None, db_note: str = "",
-                 mono=time.monotonic):
+                 mono=time.monotonic, on_account_reset=None):
         self.store = store
         self.client = client
         self.auth = auth
@@ -186,6 +186,8 @@ class Engine:
         self.policy = Policy(store, clock, localtime)
         self.on_notify = on_notify or (lambda payload: None)
         self.on_change = on_change or (lambda: None)
+        # called under the lock when an account change empties the store
+        self.on_account_reset = on_account_reset or (lambda: None)
         self.lockout = lockout
         self.paths = paths or {}
         self.db_note = db_note
@@ -403,7 +405,7 @@ class Engine:
                 # them: ci_fast_due (runs) or the notifications cadence.
                 with self.lock:
                     cands += list(self.ci_fast_due.values())
-        t = self.policy.next_timer(self.cfg)
+        t = self.policy.next_timer(self.cfg) if self.verified_account() else None  # see _housekeeping
         if t is not None:
             cands.append(now + t)
         if self.snoozed_until > now:
@@ -614,6 +616,7 @@ class Engine:
             self.src = {name: SourceState() for name in SOURCE_ORDER}
             self._load_state()
             self.last_sync_at = 0
+            self.on_account_reset()  # closes the previous account's cards
         self.on_change()
 
     def _interrupt(self, e: Exception, now: float) -> None:
@@ -677,8 +680,13 @@ class Engine:
         if self.snoozed_until and now >= self.snoozed_until:
             self.snoozed_until = 0.0
             self.store.kv_set("snoozed_until", 0)
-        for p in self.policy.housekeeping(self.cfg, self.snoozed_until, relevant=self._relevant):
-            self._notify(p)
+        # Held notifications (away release, star digest) are the stored
+        # account's items: released only while the current token is verified
+        # to be that account. After a gh switch they wait, and are dropped
+        # with the rest of its data if the new token is another account.
+        if self.verified_account():
+            for p in self.policy.housekeeping(self.cfg, self.snoozed_until, relevant=self._relevant):
+                self._notify(p)
         day = self._day(now)
         if day != self.last_housekeeping_day:
             self.last_housekeeping_day = day

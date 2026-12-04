@@ -574,7 +574,7 @@ class StatesAndCommands(EngineTestCase):
         self.first_sync()
         d = self.h.engine.diagnostics()
         self.assertNotIn(support.TOKEN, repr(d))
-        self.assertEqual(d["version"], "0.1.14")
+        self.assertEqual(d["version"], "0.1.15")
         self.assertIn("notifications", d["sources"])
 
 
@@ -611,6 +611,63 @@ class AccountSwitch(EngineTestCase):
         self.assertEqual(self.h.snapshot()["auth"]["login"], "someone-else")
         # the new account is baselined silently, never announced as new
         self.assertEqual(self.h.take(), [])
+
+    def hold(self, bucket):
+        item = self.h.snapshot()["inbox"][0]
+        self.h.store.held_add(bucket, f"{bucket}|{item['key']}", {"item": item}, 0)
+        return item
+
+    def test_held_notifications_wait_until_the_token_is_verified(self):
+        self.first_sync()
+        e = self.h.engine
+        self.h.take()
+        item = self.hold("away")
+        self.hold("star")
+        self.h.store.kv_set("star_digest_at", 0)
+        self.h.auth.providers = [("env", lambda: self.OTHER)]  # gh switched; not verified yet
+        self.h.auth.load()
+        self.assertEqual(e.verified_account(), "")
+        e._housekeeping(self.h.clock())
+        self.assertEqual(self.h.take(), [], "the stored account's items are not shown for another token")
+        self.assertTrue(self.h.store.held_list("away"), "still held, not lost")
+        self.assertGreater(e.next_wake_in(), 1, "a due digest does not spin while it waits")
+        # the same account after all: released, tagged with it
+        self.h.auth.providers = [("env", support.token_provider)]
+        self.h.auth.load()
+        e._housekeeping(self.h.clock())
+        notes = self.h.take()
+        self.assertTrue(notes)
+        self.assertEqual({n["account"] for n in notes}, {"pl0xuee"})
+        self.assertIn(item["key"], str(notes))
+
+    def test_held_notifications_go_with_the_old_accounts_data(self):
+        self.first_sync()
+        self.h.take()
+        self.hold("away")
+        self.switch_token("someone-else")
+        self.h.auth.load()  # the periodic re-read has seen the switch
+        self.h.sync()
+        self.assertFalse(self.h.store.held_list("away"))
+        self.assertFalse([n for n in self.h.take() if n.get("account") == "pl0xuee"])
+
+    def test_an_account_change_asks_to_close_the_old_cards(self):
+        self.first_sync()
+        resets = []
+        self.h.engine.on_account_reset = lambda: resets.append(self.h.engine.lock._is_owned())
+        self.switch_token("someone-else")
+        self.h.sync()
+        self.assertEqual(resets, [True], "once, under the lock the reset holds")
+
+    def test_a_new_token_for_the_same_account_closes_nothing(self):
+        self.first_sync()
+        resets = []
+        self.h.engine.on_account_reset = lambda: resets.append(1)
+        old = self.h.engine.verified_account()
+        self.switch_token("pl0xuee")
+        self.h.sync()
+        new = self.h.engine.verified_account()
+        self.assertTrue(new and new != old, "the new token was verified")
+        self.assertEqual(resets, [])
 
     def test_same_account_new_token_keeps_data(self):
         self.first_sync()
@@ -776,6 +833,46 @@ class QueuedActions(EngineTestCase):
         # the new account, named correctly, works (nothing to mark: empty is fine)
         actions, sent = self.queue("mark_all_read", self.ALL, account="Someone-Else")
         self.assertTrue(sent or not actions.empty())
+
+    def notifier_stub(self):
+        from types import SimpleNamespace
+        from backend.daemon import Daemon
+        shown, closed = [], []
+        stub = SimpleNamespace(engine=self.h.engine, _cards=[], MAX_CARDS=Daemon.MAX_CARDS,
+                               notify_send=lambda p: (shown.append(p["headline"]), 100 + len(shown))[1],
+                               _close_later=closed.append)
+        stub.notify = lambda account, headline="h": Daemon._notify(stub, {"headline": headline, "account": account})
+        stub.reset = lambda: Daemon._account_reset(stub)
+        return stub, shown, closed
+
+    def test_a_notification_is_shown_only_for_the_verified_account(self):
+        self.first_sync()
+        stub, shown, closed = self.notifier_stub()
+        self.assertEqual(stub.notify("PL0XUEE", "mine"), 101)
+        self.assertEqual(stub.notify("", "signed out"), 102, "a notice about no account")
+        for account in ("someone-else",):
+            with self.assertRaises(CommandError) as cm:
+                stub.notify(account, "theirs")
+            self.assertEqual(cm.exception.code, "account_changed")
+        self.switch_unverified()  # gh switched: the old account's card on its way is dropped
+        with self.assertRaises(CommandError):
+            stub.notify(self.ME, "late")
+        self.assertEqual(shown, ["mine", "signed out"])
+        self.assertEqual(stub._cards, [101], "only cards about an account are kept to close")
+
+    def test_an_account_change_closes_the_previous_accounts_cards(self):
+        self.first_sync()
+        stub, shown, closed = self.notifier_stub()
+        self.h.engine.on_account_reset = stub.reset
+        stub.notify(self.ME, "a")
+        stub.notify("", "signed out")
+        stub.notify(self.ME, "b")
+        AccountSwitch.switch_token(self, "someone-else")
+        self.h.sync()
+        self.assertEqual(closed, [[101, 103]], "the old account's cards, not the notice")
+        self.assertEqual(stub._cards, [])
+        stub.notify("someone-else", "new")
+        self.assertEqual(stub._cards, [104])
 
     def hidden_rows(self):
         return {r[0]: r[1] for r in self.h.store._all("SELECT key, until FROM hidden")}

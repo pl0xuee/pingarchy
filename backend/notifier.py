@@ -45,6 +45,27 @@ def _gio_call(params: tuple, hints: dict) -> int:
     return int(reply.unpack()[0])
 
 
+def _gio_close(ids: list) -> None:
+    try:
+        import gi  # noqa: PLC0415
+        gi.require_version("Gio", "2.0")
+        from gi.repository import Gio, GLib  # noqa: PLC0415
+    except (ImportError, ValueError) as e:
+        raise Unavailable("python-gobject is not installed") from e
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    except GLib.Error as e:
+        raise Unavailable(e.message or "session bus unavailable") from e
+    for nid in ids:
+        try:
+            bus.call_sync(
+                "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                "org.freedesktop.Notifications", "CloseNotification",
+                GLib.Variant("(u)", (nid,)), None, Gio.DBusCallFlags.NONE, TIMEOUT_MS, None)
+        except GLib.Error:
+            pass  # already closed by the user, or expired: nothing to do
+
+
 def build(n: dict) -> tuple[tuple, dict]:
     """Notify parameters and Omarchy hints for a validated notify command."""
     hints: dict = {"urgency": ("y", URGENCY[n["urgency"]])}
@@ -61,3 +82,11 @@ def build(n: dict) -> tuple[tuple, dict]:
 def send(n: dict, call=_gio_call) -> int:
     params, hints = build(n)
     return call(params, hints)
+
+
+def close(ids, call=_gio_close) -> None:
+    """Close these cards (ids from send) if they are still open. Only ever
+    our own: the ids Notify returned for Pingarchy's cards."""
+    ids = [int(i) for i in ids if 0 < int(i) <= 0xFFFFFFFF]
+    if ids:
+        call(ids)

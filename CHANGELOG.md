@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.15 (2026-12-04)
+
+- Desktop notifications belong to the GitHub account they are about. One already on its way when you switch accounts is dropped instead of shown. When the switch to another account is confirmed, the previous account's cards still on screen are closed.
+- Held notifications (the "while you were away" summary after quiet hours, and the star digest) only go out while the current token is confirmed to be the account they came from. After a `gh` switch they wait, and they are cleared with the rest of the old account's data if the new token is a different account.
+
 ## 0.1.14 (2026-12-04)
 
 - An action that fails after you switch GitHub accounts no longer puts anything back into the new account. Actions hide their items right away and restore them (snoozes included) if they fail or run out of time. That restore now only happens for the account the action was made for. After a switch to another account it is dropped, so the previous account's notifications and snooze times never show up in the new account's state. A new token for the same account still restores normally.

@@ -112,6 +112,16 @@ def _account(p: dict) -> str:
     return v
 
 
+def _notify_account(p: dict) -> str:
+    """The account a notification is about: the login its notify event was
+    tagged with, or "" for a notice about no account. Always given, so no
+    card is shown unbound by leaving it out."""
+    v = p.get("account")
+    if not isinstance(v, str) or (v and not LOGIN_RE.match(v)):
+        raise bad("'account' must be the GitHub login the notification is about, or \"\"")
+    return v
+
+
 def _repo(p: dict) -> str:
     v = p.get("repo")
     if not isinstance(v, str) or not REPO_RE.match(v) or not clean_repo(v):
@@ -203,7 +213,8 @@ def validate(cmd: str, params) -> dict:
                 "glyph": _text(p, "glyph", 8, required=False),
                 "urgency": urgency,
                 "replacesId": _int(p, "replacesId", 0, 0xFFFFFFFF) if "replacesId" in p else 0,
-                "actions": _actions(p)}
+                "actions": _actions(p),
+                "account": _notify_account(p)}
     if cmd == "mark_activity_seen":
         if "at" in p:
             return {"at": _int(p, "at", 0, MAX_ID), "account": _account(p)}

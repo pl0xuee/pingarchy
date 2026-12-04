@@ -156,6 +156,9 @@ class Daemon:
         os.umask(0o077)
         self.stop = threading.Event()
         self.notify_send = notifier.send
+        self.notify_close = notifier.close
+        # ids of the cards shown for the current account (see _notify)
+        self._cards: list = []
         self.lock_wait = lock_wait
         self.dir = fsutil.secure_dir(state_path or state_dir())
         self.log_path = os.path.join(self.dir, "daemon.log")
@@ -183,6 +186,7 @@ class Daemon:
             self.store, self.client, self.auth,
             on_notify=lambda p: self.emitter.send({"type": "notify", "data": p}),
             on_change=lambda: self.snap.request(),
+            on_account_reset=self._account_reset,
             lockout=self.lockout,
             paths={"state_dir": self.dir, "db": os.path.join(self.dir, DB_NAME), "log": self.log_path},
             db_note=db_note,
@@ -327,10 +331,7 @@ class Daemon:
             elif cmd == "diagnostics":
                 data = e.diagnostics()
             elif cmd == "notify":
-                try:
-                    data = {"id": self.notify_send(p)}
-                except notifier.Unavailable as err:
-                    raise CommandError("notify_unavailable", str(err)) from err
+                data = {"id": self._notify(p)}
             elif cmd in ACCOUNT_ACTIONS:
                 self._queue_action(rid, cmd, p)
                 return
@@ -340,6 +341,49 @@ class Daemon:
         except Exception as err:
             self.log.exception("command %s failed", cmd)
             self.emitter.send(reply_err(rid, "internal", type(err).__name__))
+
+    MAX_CARDS = 200
+
+    def _notify(self, p: dict) -> int:
+        """Show a desktop notification the shell worded, if it is still for
+        the verified account. Each one names the account it is about
+        (`account`, from the backend's own notify event; "" for notices
+        about no account, like signed out, which carry no account data).
+        One that names an account is shown only if that is still the
+        verified account: one already on its way when the account changed
+        is refused (account_changed) and never shown. The check and the send
+        happen under the lock an account change resets under, and the card's
+        id is kept, so the change closes the cards still open for the
+        previous account (_account_reset)."""
+        e = self.engine
+        account = p["account"]
+        with e.lock:
+            if account and not e.account_matches(account):
+                raise CommandError("account_changed", ACCOUNT_MSG)
+            try:
+                nid = self.notify_send(p)
+            except notifier.Unavailable as err:
+                raise CommandError("notify_unavailable", str(err)) from err
+            if account and nid:
+                cards = [c for c in self._cards if c != nid] + [nid]
+                self._cards = cards[-self.MAX_CARDS:]
+        return nid
+
+    def _account_reset(self) -> None:
+        """The verified account changed and its data was cleared (called by
+        the engine under its lock): close the cards still open for the
+        previous account, off this thread, so its titles stop showing."""
+        ids, self._cards = self._cards, []
+        if ids:
+            self._close_later(ids)
+
+    def _close_later(self, ids: list) -> None:
+        def run():
+            try:
+                self.notify_close(ids)
+            except Exception as err:
+                self.log.info("closing the previous account's cards failed: %s", type(err).__name__)
+        threading.Thread(target=run, name="close-cards", daemon=True).start()
 
     def _local_action(self, cmd: str, p: dict) -> dict:
         """Snooze or dismiss one item, or mark the activity feed seen. Only
